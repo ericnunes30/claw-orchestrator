@@ -775,7 +775,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
         proc = spawnEngine(this.engineBin, args, {
           launcher: this.options.launcher,
           cwd: this.options.cwd,
-          env: { ...process.env },
+          env: this._buildSpawnEnv(),
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch (err) {
@@ -1296,6 +1296,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
         bin: this.engineBin,
         cwd: this._runCwd(),
         launcher: this.options.launcher,
+        env: this._buildSpawnEnv(),
       },
     );
     const commands = commandsFromGrokAcpList(result, workflows);
@@ -1442,7 +1443,7 @@ export class PersistentGrokSession extends BaseOneShotSession {
         proc = spawnEngine(this.engineBin, args, {
           launcher: this.options.launcher,
           cwd: this.options.cwd,
-          env: { ...process.env },
+          env: this._buildSpawnEnv(),
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch (err) {

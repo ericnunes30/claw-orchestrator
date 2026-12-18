@@ -9,7 +9,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { withoutServerCredential } from './kernel/secrets.js';
+import { filterSessionEnv, withoutServerCredential } from './kernel/secrets.js';
+import { mergeNodeRuntimeOverrides } from './kernel/engine.js';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   execEngine,
@@ -45,9 +46,13 @@ function getPluginVersion(): string {
 
 // ─── Persistence ─────────────────────────────────────────────────────────────
 
-// CLAWO_SESSIONS_DIR relocates the file, so tests never touch the real one.
-const PERSIST_DIR = process.env.CLAWO_SESSIONS_DIR || path.join(os.homedir(), '.openclaw');
-const PERSIST_FILE = path.join(PERSIST_DIR, 'claude-sessions.json');
+// CLAWO_SESSIONS_DIR relocates the persistence/PID directory dynamically so isolated/test runs never touch ~/.openclaw.
+function persistDir(): string {
+  return process.env.CLAWO_SESSIONS_DIR || path.join(os.homedir(), '.openclaw');
+}
+function persistFile(): string {
+  return path.join(persistDir(), 'claude-sessions.json');
+}
 /** Largest request body the auto-proxy accepts: Anthropic's own Messages API limit (32 MB). */
 const PROXY_MAX_BODY_BYTES = 32 * 1024 * 1024;
 // PERSIST_DISK_TTL_MS imported from ./constants.js
@@ -80,8 +85,9 @@ interface PersistedSession {
 
 function loadPersistedSessions(): Map<string, PersistedSession> {
   try {
-    if (!fs.existsSync(PERSIST_FILE)) return new Map();
-    const raw = fs.readFileSync(PERSIST_FILE, 'utf8');
+    const file = persistFile();
+    if (!fs.existsSync(file)) return new Map();
+    const raw = fs.readFileSync(file, 'utf8');
     const arr: PersistedSession[] = JSON.parse(raw);
     const now = Date.now();
     // Filter out entries older than disk TTL
@@ -113,17 +119,19 @@ function savePersistedSessions(
 ): Map<string, PersistedSession> | undefined {
   const log = logger || createConsoleLogger('SessionManager');
   try {
-    fs.mkdirSync(PERSIST_DIR, { recursive: true });
-    const result = withFileLock(`${PERSIST_FILE}.lock`, () => {
+    const dir = persistDir();
+    const file = persistFile();
+    fs.mkdirSync(dir, { recursive: true });
+    const result = withFileLock(`${file}.lock`, () => {
       const merged = loadPersistedSessions();
       for (const name of dirty) {
         const entry = mine.get(name);
         if (entry) merged.set(name, entry);
         else merged.delete(name);
       }
-      const tmp = `${PERSIST_FILE}.${process.pid}.tmp`;
+      const tmp = `${file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(Array.from(merged.values()), null, 2));
-      fs.renameSync(tmp, PERSIST_FILE);
+      fs.renameSync(tmp, file);
       return merged;
     });
     if (!result.ok) {
@@ -588,7 +596,7 @@ import { normalizeForumConfig, type ForumConfig } from './kernel/forum.js';
 import { UltraappManager } from './ultraapp/manager.js';
 import { UltraappStore, defaultStoreRoot } from './ultraapp/store.js';
 import type { UltraappRouter } from './ultraapp/router.js';
-import { mcpServersUnsupported, normalizeMcpServers } from './mcp-servers.js';
+import { mcpServersUnsupported, normalizeMcpServers, type McpServers } from './mcp-servers.js';
 import {
   agentCommandProblem,
   childSessionName,
@@ -1829,7 +1837,9 @@ export class SessionManager {
     // The session forum of this manager, `fm-sessions-<pid>-<start>`: its id now, its files with the first message.
     this._messaging = new Messaging({ logger: this.logger });
     // This process delivers to the agents in terminals while it holds the forum's delivery lease.
-    this._messaging.startTtyDelivery();
+    if (!config?.disableTtyDelivery && process.env.CLAWO_HEADLESS !== '1') {
+      this._messaging.startTtyDelivery();
+    }
     this._workspaceLocks = new WorkspaceLocks({ logger: this.logger });
     this.pluginConfig = {
       // CLAUDE_BIN is what PersistentClaudeSession already honours when it gets no
@@ -2046,6 +2056,13 @@ export class SessionManager {
       ...config,
       ...(resumeId ? { resumeSessionId: resumeId } : {}),
     };
+    const safeEnv = filterSessionEnv(config.env);
+    if (safeEnv) fullConfig.env = safeEnv;
+    else delete fullConfig.env;
+    if (config.files !== undefined) fullConfig.files = { ...config.files };
+    else delete fullConfig.files;
+    if (config.swarmOverrides !== undefined) fullConfig.swarmOverrides = config.swarmOverrides;
+    else delete fullConfig.swarmOverrides;
 
     // Resolve model alias (an ACP agent's models are its own names)
     if (fullConfig.model) {
@@ -5075,22 +5092,57 @@ export class SessionManager {
     if (!coordinator) throw new Error(`the coordinator '${state.coordinator}' is not running`);
     const cfg = coordinator.config;
     const target = member.target ? delegateTarget(member.target) : undefined;
-    const engine = (target?.engine ?? member.engine) as EngineType;
+    const profile = member.profile ? state.spec.profiles?.[member.profile] : undefined;
+    const strict = state.spec.strictProfiles === true;
+    const override = strict
+      ? member.profile
+        ? cfg.swarmOverrides?.[member.profile]
+        : undefined
+      : mergeNodeRuntimeOverrides(
+          member.profile ? cfg.swarmOverrides?.[member.profile] : undefined,
+          cfg.swarmOverrides?.[member.name],
+        );
+    const mergedOverride = mergeNodeRuntimeOverrides(
+      profile?.mcpServers ? { mcpServers: profile.mcpServers } : undefined,
+      override,
+    );
+    const engine = (target?.engine ?? profile?.engine ?? member.engine) as EngineType;
     const sameEngine = engine === this._engineOf(coordinator);
     const where = member.workspace.cwd;
+    const effectiveReadOnly =
+      member.readOnly || readsOnly(cfg) || (strict && profile?.sandboxMode === undefined);
     // The tools the coordinator may not use, no worker uses either: a worker on an engine that takes no tool
     // list would run with them, so it is refused and the add fails. Its allowed tools go to a writer.
-    const denied = cfg.disallowedTools?.length ? cfg.disallowedTools : undefined;
+    const deniedSet = new Set<string>([...(cfg.disallowedTools ?? []), ...(profile?.disallowedTools ?? [])]);
+    const denied = deniedSet.size ? [...deniedSet] : undefined;
     const refused = toolLimitsProblem(engine, denied ? { disallowedTools: denied } : undefined);
     if (refused) throw new Error(`worker '${member.name}' cannot start: ${refused}`);
+    const profileAllowedRefused = profile?.allowedTools?.length
+      ? toolLimitsProblem(engine, { allowedTools: profile.allowedTools })
+      : undefined;
+    if (profileAllowedRefused) throw new Error(`worker '${member.name}' cannot start: ${profileAllowedRefused}`);
     // A command the coordinator gives a worker runs for an agent: not in a paid cloud, posting nothing outside.
     const commandRefused = member.command
       ? agentCommandProblem(member.command, Object.values(SOURCE_NATIVE_MODES))
       : undefined;
     if (commandRefused) throw new Error(`worker '${member.name}' cannot start: ${commandRefused}`);
     const lists = TOOL_LIST_ENGINES.has(engine);
-    const allowed =
-      !member.readOnly && !readsOnly(cfg) && lists && cfg.allowedTools?.length ? cfg.allowedTools : undefined;
+    const allowed = lists
+      ? profile?.allowedTools?.length
+        ? [...profile.allowedTools]
+        : !effectiveReadOnly && !readsOnly(cfg) && cfg.allowedTools?.length
+          ? [...cfg.allowedTools]
+          : undefined
+      : undefined;
+    const fallbackEngines = profile?.fallbackEngines?.length
+      ? [...profile.fallbackEngines]
+      : cfg.fallbackEngines?.length
+        ? [...cfg.fallbackEngines]
+        : undefined;
+    const acpAgent = target?.acpAgent ?? member.acpAgent ?? profile?.acpAgent;
+    const a2aAgent = target?.a2aAgent ?? member.a2aAgent ?? profile?.a2aAgent;
+    const baseWorkerPrompt = workerCharter(member.name, where, effectiveReadOnly);
+    const appendSystemPrompt = profile?.prompt ? `${baseWorkerPrompt}\n\n${profile.prompt}` : baseWorkerPrompt;
     const config: Partial<SessionConfig> & { name: string } = {
       name: member.session,
       engine,
@@ -5099,20 +5151,26 @@ export class SessionManager {
         ? { effort: member.effort }
         : target?.effort
           ? { effort: target.effort }
-          : sameEngine && cfg.effort
-            ? { effort: cfg.effort }
-            : {}),
+          : profile?.effort
+            ? { effort: profile.effort }
+            : sameEngine && cfg.effort
+              ? { effort: cfg.effort }
+              : {}),
       // Every message of the worker runs as its mode (`<swarm-add mode>`), read now so one that cannot be read fails the add.
       ...(member.mode ? { mode: member.mode } : {}),
-      ...(target?.acpAgent ? { acpAgent: target.acpAgent } : {}),
+      ...(acpAgent ? { acpAgent } : {}),
       ...(target?.customEngine ? { customEngine: target.customEngine } : {}),
-      ...(target?.a2aAgent ? { a2aAgent: target.a2aAgent } : {}),
+      ...(a2aAgent ? { a2aAgent } : {}),
       cwd: where,
       ...(cfg.addDir?.length ? { addDir: cfg.addDir } : {}),
-      ...(member.readOnly
+      ...(effectiveReadOnly
         ? readOnlyOn(engine)
         : {
-            ...(cfg.sandboxMode && cfg.sandboxMode !== 'read-only' ? { sandboxMode: cfg.sandboxMode } : {}),
+            ...(profile?.sandboxMode && profile.sandboxMode !== 'read-only'
+              ? { sandboxMode: profile.sandboxMode }
+              : cfg.sandboxMode && cfg.sandboxMode !== 'read-only'
+                ? { sandboxMode: cfg.sandboxMode }
+                : {}),
             // A writer works as the coordinator was told to, on whichever engine, as a failover carries
             // it; a reading coordinator's mode is not a writer's.
             ...(cfg.permissionMode && !readsOnly(cfg) ? { permissionMode: cfg.permissionMode } : {}),
@@ -5120,10 +5178,13 @@ export class SessionManager {
           }),
       ...(denied && lists ? { disallowedTools: [...denied] } : {}),
       ...(allowed ? { allowedTools: [...allowed] } : {}),
-      ...(cfg.fallbackEngines?.length ? { fallbackEngines: cfg.fallbackEngines } : {}),
+      ...(fallbackEngines ? { fallbackEngines } : {}),
+      ...(mergedOverride?.mcpServers ? { mcpServers: mergedOverride.mcpServers as McpServers } : {}),
+      ...(mergedOverride?.env ? { env: mergedOverride.env } : {}),
+      ...(mergedOverride?.files ? { files: mergedOverride.files } : {}),
       ...(cfg.workspaceLock ? { workspaceLock: cfg.workspaceLock } : {}),
       ...(cfg.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: cfg.workspaceLockTimeoutMs } : {}),
-      appendSystemPrompt: workerCharter(member.name, where, member.readOnly),
+      appendSystemPrompt,
       ...(member.resumeId ? { resumeSessionId: member.resumeId } : {}),
       // Not in the registry: the swarm's state keeps what it takes to start it again.
       skipPersistence: true,
@@ -8993,7 +9054,9 @@ export class SessionManager {
 
   // ─── PID Tracking ──────────────────────────────────────────────────────
 
-  private static PID_FILE = path.join(os.homedir(), '.openclaw', 'session-pids.json');
+  private static pidFile(): string {
+    return path.join(persistDir(), 'session-pids.json');
+  }
 
   /** Take a session out of memory, with the goal adapter listening to it. */
   private _removeSession(name: string): void {
@@ -9076,7 +9139,8 @@ export class SessionManager {
 
   private _savePids(): void {
     try {
-      const dir = path.dirname(SessionManager.PID_FILE);
+      const pidPath = SessionManager.pidFile();
+      const dir = path.dirname(pidPath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       // The PID file is host-shared: any SessionManager (gateway, dashboard,
       // standalone test runner) writes here. We MUST NOT overwrite entries
@@ -9085,7 +9149,7 @@ export class SessionManager {
       // they're orphans and kill them. Read-merge-write keyed by ownerPid.
       let existing: Record<string, unknown> = {};
       try {
-        existing = JSON.parse(fs.readFileSync(SessionManager.PID_FILE, 'utf8')) as Record<string, unknown>;
+        existing = JSON.parse(fs.readFileSync(pidPath, 'utf8')) as Record<string, unknown>;
       } catch {
         /* missing or malformed — start fresh */
       }
@@ -9119,7 +9183,7 @@ export class SessionManager {
         const command = this._pidCommands.get(pid);
         merged[name] = { pid, ownerPid: process.pid, since: now, ...(command ? { command } : {}) };
       }
-      fs.writeFileSync(SessionManager.PID_FILE, JSON.stringify(merged));
+      fs.writeFileSync(pidPath, JSON.stringify(merged));
     } catch {
       /* best effort */
     }
@@ -9154,8 +9218,9 @@ export class SessionManager {
 
   private _cleanupOrphanedPids(): void {
     try {
-      if (!fs.existsSync(SessionManager.PID_FILE)) return;
-      const data = JSON.parse(fs.readFileSync(SessionManager.PID_FILE, 'utf8')) as Record<string, unknown>;
+      const pidPath = SessionManager.pidFile();
+      if (!fs.existsSync(pidPath)) return;
+      const data = JSON.parse(fs.readFileSync(pidPath, 'utf8')) as Record<string, unknown>;
       for (const [name, raw] of Object.entries(data)) {
         // Resolve entry shape: legacy = number; current = { pid, ownerPid, since }.
         let pid: number;

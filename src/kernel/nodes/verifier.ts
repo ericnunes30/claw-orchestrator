@@ -16,7 +16,7 @@
  * back from a post: the outcome is this node's result.
  */
 
-import type { NodeContext, NodeResult } from '../engine.js';
+import { resolveNodeRuntimeOverride, type NodeContext, type NodeResult } from '../engine.js';
 import { runAgentStep } from '../agent-step.js';
 import { runDir } from '../store.js';
 import type { FanoutNode, NodeSpec, VerifierNode } from '../types.js';
@@ -115,6 +115,11 @@ function makeFixer(ctx: NodeContext, spec: VerifierNode, spent: { costUsd: numbe
       (text) => manager.deliverMidTurn?.(sessionName, text) ?? false,
       async (brief, relay) => {
         let streamed = '';
+        const fixerOverride = resolveNodeRuntimeOverride(
+          ctx,
+          [spec.id, `${spec.id}.fixer`, `${spec.id}:fixer`],
+          binding.mcpServers,
+        );
         const result = await runAgentStep({
           manager,
           sessionName,
@@ -140,6 +145,9 @@ function makeFixer(ctx: NodeContext, spec: VerifierNode, spent: { costUsd: numbe
             ...(held.sandboxMode ? { sandboxMode: held.sandboxMode } : {}),
             ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
             ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
+            ...(fixerOverride?.mcpServers ? { mcpServers: fixerOverride.mcpServers } : {}),
+            ...(fixerOverride?.env ? { env: fixerOverride.env } : {}),
+            ...(fixerOverride?.files ? { files: fixerOverride.files } : {}),
             permissionMode: held.permissionMode as never,
             ...(left !== undefined ? { maxBudgetUsd: left } : {}),
             // The run's session: its messages go through the run's forum.
@@ -394,20 +402,30 @@ async function pickAndLand(
     },
     diff: (c) => branchDiff(cwd, c.branch, JUDGE_DIFF_CHARS),
     judgeTarget: (binding) => judgeTarget(binding),
-    judge: async (target, i, prompt, schema) =>
-      manager
-        ? runJudge({
-            manager,
-            sessionName: `${prefix}-judge-${i + 1}`,
-            cwd,
-            target,
-            prompt,
-            schema,
-            runId: ctx.runId,
-            ...(judgeBudget !== undefined ? { budgetUsd: judgeBudget } : {}),
-            ...(limits?.disallowedTools?.length ? { disallowedTools: limits.disallowedTools } : {}),
-          })
-        : { judge: `judge ${i + 1}`, engine: target.engine, error: 'no session manager to run a judge', costUsd: 0 },
+    judge: async (target, i, prompt, schema) => {
+      if (!manager) {
+        return { judge: `judge ${i + 1}`, engine: target.engine, error: 'no session manager to run a judge', costUsd: 0 };
+      }
+      const rawJudge = judges[i];
+      const judgeMcp = typeof rawJudge === 'object' && rawJudge !== null ? rawJudge.mcpServers : undefined;
+      const judgeOverride = resolveNodeRuntimeOverride(
+        ctx,
+        [spec.id, `${spec.id}.judge`, `${spec.id}.judge.${i + 1}`, `${spec.id}:judge:${i + 1}`],
+        judgeMcp,
+      );
+      return runJudge({
+        manager,
+        sessionName: `${prefix}-judge-${i + 1}`,
+        cwd,
+        target,
+        prompt,
+        schema,
+        runId: ctx.runId,
+        ...(judgeBudget !== undefined ? { budgetUsd: judgeBudget } : {}),
+        ...(limits?.disallowedTools?.length ? { disallowedTools: limits.disallowedTools } : {}),
+        ...(judgeOverride ? { override: judgeOverride } : {}),
+      });
+    },
   });
   if (!selection.winner || !selection.branch) return refuse(selection, `no candidate to land: ${selection.reason}`);
 

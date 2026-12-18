@@ -107,6 +107,47 @@ import type { NativeModes } from './modes.js';
 import { parseUsageLimits, readUsageLimitsStandalone, type OpencodeUsageLimits } from './opencode-quota.js';
 import { opencodeMcpConfig, refuseConfiguredMcpNames } from './mcp-servers.js';
 
+function isPlainConfigObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function deepMergeOpencodeConfig(
+  base: Record<string, unknown>,
+  overlay: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(overlay)) {
+    const prev = merged[key];
+    merged[key] =
+      isPlainConfigObject(prev) && isPlainConfigObject(value) ? deepMergeOpencodeConfig(prev, value) : value;
+  }
+  return merged;
+}
+
+function parseOpencodeFileConfig(raw: string | undefined): Record<string, unknown> | undefined {
+  if (raw === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON in files['opencode.json']: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!isPlainConfigObject(parsed)) {
+    throw new Error("files['opencode.json'] must parse to a JSON object");
+  }
+  return parsed;
+}
+
+function parseExistingOpencodeEnvContent(raw: string | undefined): Record<string, unknown> | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainConfigObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Read-only enforcement for opencode.
  *
@@ -277,14 +318,14 @@ function deleteOpencodeSession(
   v2: boolean,
   launcher: readonly string[] | undefined,
   log: (message: string) => void,
+  env?: NodeJS.ProcessEnv,
 ): void {
   // V2 without `--standalone` hands the command to the background service, and
   // starts one (left running) when none is up — measured on 2.3.2.
   const args = ['session', 'delete', ...(v2 ? ['--standalone'] : []), id];
   const [head, ...rest] = launcher ?? [];
-  const run = head
-    ? execEngine(head, [...rest, bin, ...args], { timeout: 30_000 })
-    : execEngine(bin, args, { timeout: 30_000 });
+  const execOpts = env ? { env, timeout: 30_000 } : { timeout: 30_000 };
+  const run = head ? execEngine(head, [...rest, bin, ...args], execOpts) : execEngine(bin, args, execOpts);
   run.then(
     () => log(`[opencode] deleted session ${id}`),
     (err: unknown) =>
@@ -496,6 +537,8 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
   }
 
   override async start(): Promise<this> {
+    // Validate opencode.json override eagerly so malformed config fails before spawning.
+    parseOpencodeFileConfig(this.options.files?.['opencode.json']);
     // The read-only guarantee is our own agent; a session cannot also run another.
     if (this.options.sandboxMode === 'read-only' && this.options.agent) {
       throw new Error(
@@ -525,7 +568,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     // OpenCode 1 merges OPENCODE_CONFIG_CONTENT into its config files, a server of the same name included.
     // The listing sees the files alone: the session's own variable takes the place of the user's.
     if (!isOpencodeV2(version)) {
-      const env = { ...process.env };
+      const env = this._buildSpawnEnv();
       delete env.OPENCODE_CONFIG_CONTENT;
       await refuseConfiguredMcpNames('opencode1', this.options.mcpServers, {
         bin: this.engineBin,
@@ -627,12 +670,13 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
       const bin = this.engineBin;
       const v2 = this._v2;
       const launcher = this.options.launcher;
+      const env = this._buildSpawnEnv();
       const log = (m: string) => this.emit(SESSION_EVENT.LOG, m);
       pendingDeletes.set(
         id,
         setTimeout(() => {
           pendingDeletes.delete(id);
-          deleteOpencodeSession(bin, id, v2, launcher, log);
+          deleteOpencodeSession(bin, id, v2, launcher, log, env);
         }, DELETE_GRACE_MS),
       );
     } catch {
@@ -1164,14 +1208,23 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    * servers, each a top-level key of its own.
    */
   private _engineEnv(): NodeJS.ProcessEnv {
+    const baseEnv = this._buildSpawnEnv();
     const readOnly = this.options.sandboxMode === 'read-only';
     const servers = this.options.mcpServers;
-    if (!readOnly && !servers) return { ...process.env };
-    const content = {
-      ...(readOnly ? JSON.parse(this._v2 ? READ_ONLY_AGENT_CONFIG_V2 : READ_ONLY_AGENT_CONFIG) : {}),
-      ...(servers ? opencodeMcpConfig(servers, this._v2) : {}),
-    };
-    return { ...process.env, OPENCODE_CONFIG_CONTENT: JSON.stringify(content) };
+    const fileConfig = parseOpencodeFileConfig(this.options.files?.['opencode.json']);
+    if (!readOnly && !servers && !fileConfig) return baseEnv;
+    let content: Record<string, unknown> = parseExistingOpencodeEnvContent(baseEnv.OPENCODE_CONFIG_CONTENT) ?? {};
+    if (fileConfig) {
+      content = deepMergeOpencodeConfig(content, fileConfig);
+    }
+    if (readOnly) {
+      const ro = JSON.parse(this._v2 ? READ_ONLY_AGENT_CONFIG_V2 : READ_ONLY_AGENT_CONFIG) as Record<string, unknown>;
+      content = deepMergeOpencodeConfig(content, ro);
+    }
+    if (servers) {
+      content = deepMergeOpencodeConfig(content, opencodeMcpConfig(servers, this._v2) as Record<string, unknown>);
+    }
+    return { ...baseEnv, OPENCODE_CONFIG_CONTENT: JSON.stringify(content) };
   }
 
   /** The agent a turn names: read-only first, then a plan turn's, the session's, or the one a plan turn left. */

@@ -46,6 +46,7 @@ import {
   FALLBACK_MODEL,
 } from './models.js';
 import { buildSanitizer } from './sanitize.js';
+import { withoutServerCredential } from './kernel/secrets.js';
 import { resolveCustomEngine } from './engine-presets.js';
 import { customPlanMode } from './workspace-lock.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
@@ -339,10 +340,12 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     if (a.extra?.length) args.push(...a.extra);
 
     // Spawn environment
+    const sessionEnv = this.options.env ? withoutServerCredential(this.options.env) : undefined;
     const spawnEnv: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
       ...this.engineConfig.env,
+      ...sessionEnv,
     };
 
     this.proc = spawnEngine(this.engineBin, args, {
@@ -624,9 +627,11 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     if (a.extra?.length) args.push(...a.extra);
 
     const timeout = options.timeout || TURN_TIMEOUT_MS;
+    const sessionEnv = this.options.env ? withoutServerCredential(this.options.env) : undefined;
     const spawnEnv: NodeJS.ProcessEnv = {
       ...process.env,
       ...this.engineConfig.env,
+      ...sessionEnv,
     };
 
     return new Promise<TurnResult>((resolve, reject) => {

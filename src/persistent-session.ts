@@ -46,6 +46,7 @@ import {
   type ModelPricing,
 } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
+import { withoutServerCredential } from './kernel/secrets.js';
 import { readImageFile } from './validation.js';
 import { removeAccountSettings, writeAccountSettings, type AccountUsage } from './claude-accounts.js';
 import {
@@ -904,9 +905,11 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     // Build spawn environment
     // Preserve the parent process PATH so the resolved binary and any PATH-relative
     // tools (git, node, npm, etc.) remain accessible on all platforms and distros.
+    const sessionEnv = this.options.env ? withoutServerCredential(this.options.env) : undefined;
     const spawnEnv: NodeJS.ProcessEnv = {
       ...process.env,
-      PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+      ...sessionEnv,
+      PATH: sessionEnv?.PATH || process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
     };
     // Without a baseUrl the child talks to the official API — an inherited
     // proxy-scoped ANTHROPIC_API_KEY (not sk-ant-*) would take precedence over the
@@ -914,9 +917,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     const inheritedKey = spawnEnv.ANTHROPIC_API_KEY;
     if (
       inheritedKey &&
+      !sessionEnv?.ANTHROPIC_API_KEY &&
       !inheritedKey.startsWith('sk-ant-') &&
       !this.options.baseUrl &&
-      !process.env.ANTHROPIC_BASE_URL
+      !spawnEnv.ANTHROPIC_BASE_URL
     ) {
       delete spawnEnv.ANTHROPIC_API_KEY;
     }

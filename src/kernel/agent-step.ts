@@ -19,6 +19,7 @@ import type { Logger } from '../logger.js';
 import { memberSendOptions } from '../member-run.js';
 import type { ModeSpec } from '../modes.js';
 import type { SendOptions, SendResult, SessionConfig, SessionInfo, SessionStats } from '../types.js';
+import type { NodeUsage } from './types.js';
 import type { GoalSession } from './nodes/goal.js';
 import type { ClaudeGoalOpen as GoalSessionOpen } from '../claude-goal-session.js';
 
@@ -93,6 +94,9 @@ export interface AgentStepResult {
   sessionName: string;
   durationMs: number;
   costUsd?: number;
+  usage?: NodeUsage;
+  engine?: string;
+  model?: string;
   /** With `jsonSchema` in the config: the value the session read from the reply, and why there is none. */
   structuredOutput?: unknown;
   structuredOutputError?: string;
@@ -103,22 +107,44 @@ export interface AgentStepResult {
   okSource: 'counter' | 'no-throw' | 'error';
 }
 
+interface StatsSnapshot {
+  turns: number;
+  turnsSucceeded: number;
+  costUsd: number;
+  hasCost: boolean;
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+  engine?: string;
+  model?: string;
+}
+
+const finiteOrZero = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+
 /**
- * Snapshot the two counters we compare across a send.
+ * Snapshot the counters we compare across a send.
  *
  * Copied rather than aliased on purpose: the real `getStats()` happens to build
  * a fresh object each call, but nothing states that as a contract, and a
  * before/after pair that turns out to be the same reference silently compares a
  * value against itself and always reports success.
  */
-function statsOf(
-  manager: SessionManagerLike,
-  name: string,
-): { turns: number; turnsSucceeded: number; costUsd: number } | undefined {
+function statsOf(manager: SessionManagerLike, name: string): StatsSnapshot | undefined {
   if (!manager.getStatus) return undefined;
   try {
-    const s = manager.getStatus(name).stats;
-    return { turns: s.turns, turnsSucceeded: s.turnsSucceeded, costUsd: s.costUsd };
+    const info = manager.getStatus(name);
+    const s = info.stats;
+    return {
+      turns: finiteOrZero(s.turns),
+      turnsSucceeded: finiteOrZero(s.turnsSucceeded),
+      costUsd: finiteOrZero(s.costUsd),
+      hasCost: typeof s.costUsd === 'number' && Number.isFinite(s.costUsd),
+      tokensIn: finiteOrZero(s.tokensIn),
+      tokensOut: finiteOrZero(s.tokensOut),
+      cachedTokens: finiteOrZero(s.cachedTokens),
+      ...(info.engine ? { engine: info.engine } : {}),
+      ...(info.reportedModel || info.model ? { model: info.reportedModel || info.model } : {}),
+    };
   } catch {
     return undefined;
   }
@@ -172,13 +198,39 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
       okSource = 'error';
     }
 
+    const costUsd =
+      after && before
+        ? after.hasCost || before.hasCost
+          ? Math.max(0, after.costUsd - before.costUsd)
+          : (result.usage?.costUsd ?? undefined)
+        : after?.hasCost
+          ? after.costUsd
+          : result.usage?.costUsd;
+    const usage: NodeUsage = {
+      costUsd: finiteOrZero(costUsd),
+      inputTokens:
+        after && before ? Math.max(0, after.tokensIn - before.tokensIn) : finiteOrZero(result.usage?.tokensIn ?? after?.tokensIn),
+      outputTokens:
+        after && before ? Math.max(0, after.tokensOut - before.tokensOut) : finiteOrZero(result.usage?.tokensOut ?? after?.tokensOut),
+      reasoningTokens: 0,
+      cacheReadTokens:
+        after && before ? Math.max(0, after.cachedTokens - before.cachedTokens) : finiteOrZero(after?.cachedTokens),
+      cacheWriteTokens: 0,
+    };
+
+    const engine = after?.engine ?? args.config?.engine;
+    const model = after?.model ?? args.config?.resolvedModel ?? args.config?.model;
+
     return {
       ok,
       output: result.output ?? '',
       error: result.error,
       sessionName,
       durationMs: Date.now() - startedAt,
-      costUsd: after && before ? Math.max(0, after.costUsd - before.costUsd) : after?.costUsd,
+      costUsd,
+      usage,
+      ...(engine ? { engine } : {}),
+      ...(model ? { model } : {}),
       ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
       ...(result.structuredOutputError ? { structuredOutputError: result.structuredOutputError } : {}),
       okSource,

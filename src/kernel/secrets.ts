@@ -69,3 +69,14 @@ export function withoutServerCredential(env: NodeJS.ProcessEnv): NodeJS.ProcessE
   for (const name of SERVER_CREDENTIAL_VARS) delete out[name];
   return out;
 }
+
+/** Copy a string env map without server credentials; returns undefined if empty. */
+export function filterSessionEnv(env: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!env) return undefined;
+  const cleaned = withoutServerCredential(env);
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(cleaned)) {
+    if (typeof value === 'string') out[key] = value;
+  }
+  return Object.keys(out).length ? out : undefined;
+}

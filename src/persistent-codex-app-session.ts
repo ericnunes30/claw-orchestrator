@@ -43,6 +43,7 @@ import { killEngineTree, signalEngineGroup, spawnEngine, STOPPED_ENGINE_GRACE_MS
 import { EventEmitter } from 'node:events';
 import * as readline from 'node:readline';
 import * as fs from 'node:fs';
+import { homedir } from 'node:os';
 import * as path from 'node:path';
 
 import type {
@@ -73,7 +74,13 @@ import {
   AUX_TIMEOUT_MS,
 } from './constants.js';
 import { sanitizeSecrets } from './sanitize.js';
-import { CODEX_NATIVE_MODES, codexReasoningEffort } from './persistent-codex-session.js';
+import {
+  CODEX_NATIVE_MODES,
+  codexReasoningEffort,
+  prepareIsolatedCodexHome,
+  type IsolatedCodexHome,
+} from './persistent-codex-session.js';
+import { filterSessionEnv } from './kernel/secrets.js';
 import type { NativeModes } from './modes.js';
 import { codexConfigObject, codexFeatureArgs } from './codex-config.js';
 import { McpSecretFiles, codexMcp, refuseConfiguredMcpNames } from './mcp-servers.js';
@@ -95,7 +102,6 @@ import {
 } from './codex-commands.js';
 import {
   codexCostParts,
-  codexSessionsRoot,
   findCodexRollout,
   reviewRolloutUsage,
   rolloutTotals,
@@ -462,6 +468,22 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
   private _skills?: { at: number; skills: CodexSkill[] };
   /** The thread's rollout file, as `thread/start` / `thread/resume` reported it. */
   private _rolloutFile?: string;
+  /** Ephemeral CODEX_HOME created when files['.codex/config.toml'] is supplied; removed on stop/exit. */
+  private _codexHome?: IsolatedCodexHome;
+
+  private _buildSpawnEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    const customEnv = filterSessionEnv(this.options.env);
+    return {
+      ...process.env,
+      ...customEnv,
+      ...extra,
+    };
+  }
+
+  private _codexSessionsRoot(): string {
+    const home = this._codexHome?.dir || this.options.env?.CODEX_HOME || process.env.CODEX_HOME || path.join(homedir(), '.codex');
+    return path.join(home, 'sessions');
+  }
 
   constructor(config: SessionConfig, codexBin?: string) {
     super();
@@ -536,27 +558,42 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       this.options.cwd = path.resolve(this.options.cwd);
       if (!fs.existsSync(this.options.cwd)) fs.mkdirSync(this.options.cwd, { recursive: true });
     }
-    // Awaited only with servers to check: without, the process starts before start() yields.
-    if (this.options.mcpServers) {
-      await refuseConfiguredMcpNames('codex', this.options.mcpServers, {
-        bin: this.codexBin,
-        cwd: this.options.cwd,
-        launcher: this.options.launcher,
-      });
-    }
+    this._codexHome?.dispose();
+    this._codexHome = prepareIsolatedCodexHome(
+      this.options.files?.['.codex/config.toml'],
+      this._buildSpawnEnv(),
+    );
+    const codexHomeEnv = this._codexHome ? { CODEX_HOME: this._codexHome.dir } : undefined;
+    try {
+      // Awaited only with servers to check: without, the process starts before start() yields.
+      if (this.options.mcpServers) {
+        await refuseConfiguredMcpNames('codex', this.options.mcpServers, {
+          bin: this.codexBin,
+          cwd: this.options.cwd,
+          launcher: this.options.launcher,
+          env: this._buildSpawnEnv(codexHomeEnv),
+        });
+      }
 
-    // The session's MCP servers as process-level overrides: every thread this
-    // process opens, resumes or forks, and the goal loop's own turns, read them.
-    const mcp = codexMcp(this.options.mcpServers, this.options.sandboxMode === 'read-only', this._mcpSecrets);
-    const mcpArgs = mcp.args;
-    const args = ['app-server', '--listen', 'stdio://', '--enable', 'goals', ...featureArgs, ...mcpArgs];
-    const child = spawnEngine(this.codexBin, args, {
-      launcher: this.options.launcher,
-      cwd: this.options.cwd,
-      env: { ...process.env, ...mcp.env },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    this.proc = child;
+      // The session's MCP servers as process-level overrides: every thread this
+      // process opens, resumes or forks, and the goal loop's own turns, read them.
+      const mcp = codexMcp(this.options.mcpServers, this.options.sandboxMode === 'read-only', this._mcpSecrets);
+      const mcpArgs = mcp.args;
+      const args = ['app-server', '--listen', 'stdio://', '--enable', 'goals', ...featureArgs, ...mcpArgs];
+      const child = spawnEngine(this.codexBin, args, {
+        launcher: this.options.launcher,
+        cwd: this.options.cwd,
+        env: this._buildSpawnEnv({ ...mcp.env, ...codexHomeEnv }),
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      this.proc = child;
+    } catch (err) {
+      this._mcpSecrets.dispose();
+      this._codexHome?.dispose();
+      this._codexHome = undefined;
+      throw err;
+    }
+    const child = this.proc;
 
     this._rl = readline.createInterface({ input: this.proc.stdout!, crlfDelay: Infinity });
     this._rl.on('line', (line) => this._handleLine(line));
@@ -572,7 +609,11 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     const end = (code: number | null, reason: string): void => {
       if (ended) return;
       ended = true;
-      if (this.proc === child) this._mcpSecrets.dispose();
+      if (this.proc === child) {
+        this._mcpSecrets.dispose();
+        this._codexHome?.dispose();
+        this._codexHome = undefined;
+      }
       this._isReady = false;
       for (const pending of this.pendingRequests.values()) {
         pending.reject(new Error(`codex app-server ${reason} before responding`));
@@ -681,7 +722,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     // session included: the thread's total as its rollout last recorded it is the baseline.
     if (!started && resumeId) {
       try {
-        const file = findCodexRollout(resumeId);
+        const file = findCodexRollout(resumeId, this._codexSessionsRoot());
         const prior = file ? rolloutTotals(file) : undefined;
         if (prior) {
           this._threadUsage.set(this.threadId, prior);
@@ -765,6 +806,8 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
 
   stop(): void {
     this._mcpSecrets.dispose();
+    this._codexHome?.dispose();
+    this._codexHome = undefined;
     if (this._rl) {
       this._rl.close();
       this._rl = null;
@@ -1647,7 +1690,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     if (this.currentTurnId === undefined) return undefined;
     let usd = Math.max(0, this._stats.costUsd - this._turnCostBase);
     if (this._reviewSince !== undefined && this.threadId && !this.options.noSessionPersistence) {
-      const reviewer = reviewRolloutUsage(this.threadId, this._reviewSince);
+      const reviewer = reviewRolloutUsage(this.threadId, this._reviewSince, this._codexSessionsRoot());
       if (reviewer.totals) {
         const cost = codexCostParts(reviewer.model ?? this._turnPricedModel(), reviewer.totals);
         usd += cost.input + cost.cached + cost.output;
@@ -1930,7 +1973,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
     const auxTimeout = opts.timeout || AUX_TIMEOUT_MS;
     switch (name) {
       case 'rollout': {
-        const file = this._rolloutFile ?? findCodexRollout(this.threadId);
+        const file = this._rolloutFile ?? findCodexRollout(this.threadId, this._codexSessionsRoot());
         return {
           name,
           ok: !!file,
@@ -2179,9 +2222,10 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
 
   /** The reviewer thread's spend, from its rollout; read again once if codex has not written it yet. */
   private async _addReviewerUsage(since: number): Promise<void> {
-    if (!this.threadId || this.options.noSessionPersistence || !fs.existsSync(codexSessionsRoot())) return;
+    const sessionsRoot = this._codexSessionsRoot();
+    if (!this.threadId || this.options.noSessionPersistence || !fs.existsSync(sessionsRoot)) return;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const r = reviewRolloutUsage(this.threadId, since);
+      const r = reviewRolloutUsage(this.threadId, since, sessionsRoot);
       if (r.totals) {
         this._recordExtraUsage(r.totals, r.model);
         return;

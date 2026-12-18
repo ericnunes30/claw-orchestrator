@@ -772,10 +772,12 @@ export class PersistentCursorSession extends BaseOneShotSession {
       const proc = spawnEngine(this.engineBin, args, {
         launcher: this.options.launcher,
         cwd: spawnCwd,
-        env: { ...process.env, ...(configDir ? { CURSOR_CONFIG_DIR: configDir } : {}) },
+        env: this._buildSpawnEnv(configDir ? { CURSOR_CONFIG_DIR: configDir } : undefined),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       this.currentProc = proc;
+      proc.stdin?.on('error', () => {});
+      proc.stdin?.end();
       this._liveProcs.add(proc);
       proc.once('close', () => this._liveProcs.delete(proc));
       const run: CursorRun = {

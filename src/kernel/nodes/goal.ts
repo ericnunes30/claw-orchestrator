@@ -41,6 +41,7 @@ import {
   goalCommandProblem,
   goalFallbackEngines,
   goalSessionEngine,
+  resolveNodeRuntimeOverride,
   type NodeContext,
   type NodeResult,
   type SteerEntry,
@@ -805,6 +806,7 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
       engineName,
       limits,
     );
+    const override = resolveNodeRuntimeOverride(ctx, [spec.id]);
     try {
       await manager.startSession({
         name: sessionName,
@@ -827,6 +829,9 @@ export async function executeGoalNode(node: NodeSpec, ctx: NodeContext): Promise
         ...(spec.command !== undefined && at === 0 && turns ? { turnCommand: spec.command } : {}),
         ...(spec.workspaceLock ? { workspaceLock: spec.workspaceLock } : {}),
         ...(spec.workspaceLockTimeoutMs ? { workspaceLockTimeoutMs: spec.workspaceLockTimeoutMs } : {}),
+        ...(override?.mcpServers ? { mcpServers: override.mcpServers } : {}),
+        ...(override?.env ? { env: override.env } : {}),
+        ...(override?.files ? { files: override.files } : {}),
         permissionMode: held.permissionMode as never,
         // The run's session: its messages go through the run's forum.
         ownerRunId: ctx.runId,

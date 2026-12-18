@@ -24,7 +24,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { normalizeFallbackTarget, type FallbackTarget } from './failover.js';
-import type { EffortLevel } from './types.js';
+import { EFFORT_LEVELS, ENGINE_TYPES, type EffortLevel, type EngineType, type SessionConfig } from './types.js';
+import { normalizeMcpServers, type McpServers } from './mcp-servers.js';
 import {
   agentBlocks,
   blockRecipients as agentBlockRecipients,
@@ -35,6 +36,51 @@ import {
 } from './kernel/forum/grammar.js';
 
 // ─── Spec ───────────────────────────────────────────────────────────────────
+
+export type SwarmProfileWorkspace = 'worktree' | 'inherit' | 'author';
+
+const SWARM_PROFILE_WORKSPACES: ReadonlySet<string> = new Set<SwarmProfileWorkspace>([
+  'worktree',
+  'inherit',
+  'author',
+]);
+const SWARM_PROFILE_SANDBOX_MODES: ReadonlySet<string> = new Set([
+  'read-only',
+  'workspace-write',
+  'danger-full-access',
+]);
+const SWARM_PROFILE_KEYS: ReadonlySet<string> = new Set([
+  'engine',
+  'model',
+  'effort',
+  'acpAgent',
+  'a2aAgent',
+  'sandboxMode',
+  'allowedTools',
+  'disallowedTools',
+  'mcpServers',
+  'fallbackEngines',
+  'workspace',
+  'workspaces',
+  'prompt',
+]);
+
+/** Declarative worker profile in a swarm's closed catalog (`SwarmSpec.profiles`). */
+export interface SwarmProfileSpec {
+  engine: Exclude<EngineType, 'custom'>;
+  model?: string;
+  effort?: EffortLevel;
+  acpAgent?: string;
+  a2aAgent?: string;
+  sandboxMode?: SessionConfig['sandboxMode'];
+  allowedTools?: string[];
+  disallowedTools?: string[];
+  mcpServers?: McpServers;
+  fallbackEngines?: string[];
+  workspace?: SwarmProfileWorkspace;
+  workspaces?: SwarmProfileWorkspace[];
+  prompt?: string;
+}
 
 /** `swarm` as a session takes it. */
 export interface SwarmSpec {
@@ -51,6 +97,10 @@ export interface SwarmSpec {
    * told once, and a swarm it then leaves as it is ends `stalled`. `clawo swarm` sets it.
    */
   unattended?: boolean;
+  /** Closed catalog of worker profiles referenced by `<swarm-add profile="...">`. */
+  profiles?: Record<string, SwarmProfileSpec>;
+  /** When true, `<swarm-add>` accepts only `name`, `profile`, and optionally `workspace`, rejecting ad-hoc engine/model/override attrs. */
+  strictProfiles?: boolean;
 }
 
 export const DEFAULT_SWARM_WORKERS = 4;
@@ -73,13 +123,100 @@ export const COORDINATOR = 'coordinator';
 /** Names no worker may take: the coordinator, the broadcast, and the forum's reserved authors. */
 export const RESERVED_SWARM_NAMES = new Set([COORDINATOR, 'all', 'user', 'orchestrator']);
 
+function normalizeProfileWorkspaceList(raw: unknown, label: string): SwarmProfileWorkspace[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error(`${label} must be a non-empty list of worktree, inherit, author`);
+  }
+  const out: SwarmProfileWorkspace[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !SWARM_PROFILE_WORKSPACES.has(item.trim())) {
+      throw new Error(`${label} entries must be one of worktree, inherit, author`);
+    }
+    const ws = item.trim() as SwarmProfileWorkspace;
+    if (!out.includes(ws)) out.push(ws);
+  }
+  return out;
+}
+
+function normalizeStringList(raw: unknown, label: string): string[] {
+  if (!Array.isArray(raw) || !raw.every((x) => typeof x === 'string' && x.trim())) {
+    throw new Error(`${label} must be a list of non-empty strings`);
+  }
+  return raw.map((x) => (x as string).trim());
+}
+
+function normalizeSwarmProfile(id: string, raw: unknown): SwarmProfileSpec {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`swarm.profiles.${id} must be an object`);
+  }
+  const p = raw as Record<string, unknown>;
+  const unknown = Object.keys(p).filter((k) => !SWARM_PROFILE_KEYS.has(k));
+  if (unknown.length) {
+    throw new Error(`swarm.profiles.${id} takes no ${unknown.join(', ')}`);
+  }
+  const engineRaw = typeof p.engine === 'string' ? p.engine.trim() : '';
+  if (!engineRaw || !(ENGINE_TYPES as readonly string[]).includes(engineRaw) || engineRaw === 'custom') {
+    throw new Error(`swarm.profiles.${id}.engine must be a valid non-custom engine`);
+  }
+  const out: SwarmProfileSpec = {
+    engine: engineRaw as Exclude<EngineType, 'custom'>,
+  };
+  for (const field of ['model', 'acpAgent', 'a2aAgent'] as const) {
+    const v = p[field];
+    if (v === undefined) continue;
+    if (typeof v !== 'string' || !v.trim()) throw new Error(`swarm.profiles.${id}.${field} must be a non-empty string`);
+    out[field] = v.trim();
+  }
+  if (p.effort !== undefined) {
+    if (typeof p.effort !== 'string' || !(EFFORT_LEVELS as readonly string[]).includes(p.effort.trim().toLowerCase())) {
+      throw new Error(`swarm.profiles.${id}.effort must be one of ${EFFORT_LEVELS.join(', ')}`);
+    }
+    out.effort = p.effort.trim().toLowerCase() as EffortLevel;
+  }
+  if (p.sandboxMode !== undefined) {
+    if (typeof p.sandboxMode !== 'string' || !SWARM_PROFILE_SANDBOX_MODES.has(p.sandboxMode)) {
+      throw new Error(`swarm.profiles.${id}.sandboxMode must be read-only, workspace-write, or danger-full-access`);
+    }
+    out.sandboxMode = p.sandboxMode as SessionConfig['sandboxMode'];
+  }
+  if (p.allowedTools !== undefined) {
+    out.allowedTools = normalizeStringList(p.allowedTools, `swarm.profiles.${id}.allowedTools`);
+  }
+  if (p.disallowedTools !== undefined) {
+    out.disallowedTools = normalizeStringList(p.disallowedTools, `swarm.profiles.${id}.disallowedTools`);
+  }
+  if (p.mcpServers !== undefined) {
+    const servers = normalizeMcpServers(p.mcpServers);
+    if (servers) out.mcpServers = servers;
+  }
+  if (p.fallbackEngines !== undefined) {
+    const list = normalizeStringList(p.fallbackEngines, `swarm.profiles.${id}.fallbackEngines`);
+    for (const entry of list) normalizeFallbackTarget(entry);
+    out.fallbackEngines = list;
+  }
+  if (p.workspace !== undefined) {
+    if (typeof p.workspace !== 'string' || !SWARM_PROFILE_WORKSPACES.has(p.workspace.trim())) {
+      throw new Error(`swarm.profiles.${id}.workspace must be worktree, inherit, or author`);
+    }
+    out.workspace = p.workspace.trim() as SwarmProfileWorkspace;
+  }
+  if (p.workspaces !== undefined) {
+    out.workspaces = normalizeProfileWorkspaceList(p.workspaces, `swarm.profiles.${id}.workspaces`);
+  }
+  if (p.prompt !== undefined) {
+    if (typeof p.prompt !== 'string') throw new Error(`swarm.profiles.${id}.prompt must be a string`);
+    out.prompt = p.prompt;
+  }
+  return out;
+}
+
 /** Read `swarm` as a caller gives it: `true`, or an object. Undefined for none. */
 export function normalizeSwarm(raw: unknown): SwarmSpec | undefined {
   if (raw === undefined || raw === false || raw === null) return undefined;
   if (raw === true) return {};
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('swarm must be true or an object');
   const spec = raw as Record<string, unknown>;
-  const keys = ['engines', 'maxWorkers', 'maxTurns', 'turnTimeoutMs', 'unattended'];
+  const keys = ['engines', 'maxWorkers', 'maxTurns', 'turnTimeoutMs', 'unattended', 'profiles', 'strictProfiles'];
   const unknown = Object.keys(spec).filter((k) => !keys.includes(k));
   if (unknown.length) throw new Error(`swarm takes no ${unknown.join(', ')}`);
   const out: SwarmSpec = {};
@@ -104,6 +241,24 @@ export function normalizeSwarm(raw: unknown): SwarmSpec | undefined {
   if (spec.unattended !== undefined) {
     if (typeof spec.unattended !== 'boolean') throw new Error('swarm.unattended must be true or false');
     out.unattended = spec.unattended;
+  }
+  if (spec.strictProfiles !== undefined) {
+    if (typeof spec.strictProfiles !== 'boolean') throw new Error('swarm.strictProfiles must be true or false');
+    out.strictProfiles = spec.strictProfiles;
+  }
+  if (spec.profiles !== undefined) {
+    if (!spec.profiles || typeof spec.profiles !== 'object' || Array.isArray(spec.profiles)) {
+      throw new Error('swarm.profiles must be an object mapping profile ids to definitions');
+    }
+    const profiles: Record<string, SwarmProfileSpec> = {};
+    for (const [rawId, rawProfile] of Object.entries(spec.profiles as Record<string, unknown>)) {
+      const id = rawId.trim();
+      if (!/^[a-z][a-z0-9_-]{0,63}$/.test(id)) {
+        throw new Error(`swarm.profiles key '${rawId}' must match ^[a-z][a-z0-9_-]{0,63}$`);
+      }
+      profiles[id] = normalizeSwarmProfile(id, rawProfile);
+    }
+    out.profiles = profiles;
   }
   return out;
 }
@@ -271,13 +426,63 @@ export function renderSwarmRoster(members: SwarmRosterEntry[]): string {
 
 // ─── Charters ───────────────────────────────────────────────────────────────
 
+function formatProfileCatalog(spec: SwarmSpec): string {
+  const entries = Object.entries(spec.profiles ?? {});
+  if (!entries.length) return '';
+  const lines = entries.map(([id, p]) => {
+    const parts: string[] = [p.engine];
+    if (p.model) parts.push(`model=${p.model}`);
+    if (p.acpAgent) parts.push(`acpAgent=${p.acpAgent}`);
+    if (p.sandboxMode) parts.push(`sandbox=${p.sandboxMode}`);
+    const ws = p.workspaces?.length ? p.workspaces.join('|') : p.workspace;
+    if (ws) parts.push(`workspace=${ws}`);
+    return `- ${id} (${parts.join(', ')})`;
+  });
+  return `\n\nAvailable worker profiles:\n${lines.join('\n')}`;
+}
+
 /** What the coordinator is told when the swarm starts (its first turn's system prompt). */
 export function coordinatorCharter(spec: SwarmSpec): string {
   const engines = spec.engines?.length ? spec.engines.join(', ') : 'any engine clawo runs';
   const maxWorkers = spec.maxWorkers ?? DEFAULT_SWARM_WORKERS;
+  const catalog = formatProfileCatalog(spec);
+  if (spec.strictProfiles) {
+    return `You coordinate a swarm. The user talks to you; you add workers — other agents, each in a
+conversation of its own, from the preconfigured profile catalog — hand them the work, judge what comes back, and report to the user.
+You are "coordinator" on the swarm's board; the workers post to you and to each other there.${catalog}
+
+You act by writing blocks in your reply, each starting at the start of a line (not in a code block):
+
+<swarm-add name="parser" profile="<profile-id>" workspace="worktree">
+What it owns, what it must not touch, what it needs to know, and what done looks like.
+</swarm-add>
+  Adds a worker from the configured profile catalog and gives it its brief, which is posted on the board as yours and is all it knows.
+  Strict profile mode is enabled: <swarm-add> ONLY accepts name="...", profile="<id>", and workspace="worktree|inherit|<author>" ONLY when that profile declares multiple allowed workspaces.
+  Do NOT pass engine, model, acpAgent, mcpServers, env, baseUrl, cwd, read-only, tools, fallbackEngines, effort, mode, or command attributes — they will be rejected.
+<swarm-post to="parser,verifier">text</swarm-post>
+  Posts on the board. to= names who it is for (a name, "all"); only they are woken.
+<swarm-land name="parser"/>
+  Merges the worker's branch into your directory. On a conflict clawo merges your HEAD into its branch
+  instead and the worker resolves it; land again then.
+<swarm-kill name="parser"/>
+  Stops a worker for good; its branch is kept.
+<swarm-done>summary</swarm-done>
+  Ends the swarm: every worker stops. Land what you want kept first.
+
+How to run it:
+- Split the task into pieces that do not touch the same files, one worker per piece; at most ${maxWorkers}
+  workers at a time. Give a verifier (read-only, workspace="<author>") to every two to four authors: it
+  reports problems to the author by name and never fixes them itself.
+- Do not do the work yourself. Keep your turns short: brief, judge, reply, and end the turn.
+- Workers answer when their turn ends; you are woken when a post names you. Each of your turns starts with
+  the posts for you in <swarm-board> and who is where in <swarm-roster>. Refer to posts by id (p00012).
+- Tell workers to post "[done] <summary>" to you when their piece is finished, and to name the next peer
+  (an author its verifier) rather than you when the work goes on between them.
+- When the work is done and landed, write <swarm-done>.`;
+  }
   return `You coordinate a swarm. The user talks to you; you add workers — other agents, each in a
 conversation of its own, on ${engines} — hand them the work, judge what comes back, and report to the user.
-You are "coordinator" on the swarm's board; the workers post to you and to each other there.
+You are "coordinator" on the swarm's board; the workers post to you and to each other there.${catalog}
 
 You act by writing blocks in your reply, each starting at the start of a line (not in a code block):
 
@@ -285,7 +490,7 @@ You act by writing blocks in your reply, each starting at the start of a line (n
 What it owns, what it must not touch, what it needs to know, and what done looks like.
 </swarm-add>
   Adds a worker and gives it its brief, which is posted on the board as yours and is all it knows.
-  engine: "codex", "codex:<model>", "claude:opus", "agy", "grok", "cursor", "opencode", "acp:<preset>";
+  ${catalog ? 'profile="<id>" selects a preconfigured profile from Available worker profiles above.\n  ' : ''}engine: "codex", "codex:<model>", "claude:opus", "agy", "grok", "cursor", "opencode", "acp:<preset>";
   left out, it runs on your engine and model. Use other engines when the user asks for them.
   workspace: "worktree" (its own git worktree and branch, from your HEAD: for anyone who edits),
   "inherit" (your directory; read-only unless read-only="false"), or a worker's name (that worker's
@@ -364,8 +569,12 @@ export interface SwarmMember {
   name: string;
   /** The session it runs as. */
   session: string;
+  /** Profile id selected from `SwarmSpec.profiles`. */
+  profile?: string;
   engine: string;
   model?: string;
+  acpAgent?: string;
+  a2aAgent?: string;
   /** The engine as the coordinator named it (`"codex:gpt-5.5"`), to start it again. */
   target?: string;
   /** Its reasoning effort (`effort=`). */

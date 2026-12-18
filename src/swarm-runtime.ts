@@ -40,6 +40,7 @@ import {
   workerTarget,
   type SwarmBlock,
   type SwarmMember,
+  type SwarmProfileSpec,
   type SwarmRunState,
   type SwarmSpec,
   type SwarmState,
@@ -690,6 +691,38 @@ export class SwarmRuntime {
     const name = checkWorkerName(b.attrs.name);
     const brief = b.body.trim();
     if (!brief) throw new Error(`a worker needs a brief: what it owns, what it must not touch, what done looks like`);
+    const strict = this.state.spec.strictProfiles === true;
+    if (strict) {
+      const strictAttrs = new Set(['name', 'profile', 'workspace']);
+      const forbidden = Object.keys(b.attrs).filter((k) => !strictAttrs.has(k));
+      if (forbidden.length) {
+        throw new Error(
+          `strictProfiles forbids attribute(s) ${forbidden.join(', ')} on <swarm-add>; use profile="<id>" instead`,
+        );
+      }
+    }
+    const profileId = (b.attrs.profile ?? '').trim() || undefined;
+    let profile: SwarmProfileSpec | undefined;
+    if (strict) {
+      if (!profileId || !this.state.spec.profiles?.[profileId]) {
+        const known = Object.keys(this.state.spec.profiles ?? {});
+        throw new Error(
+          known.length
+            ? `<swarm-add> requires a valid profile from [${known.join(', ')}] when strictProfiles is enabled`
+            : '<swarm-add> requires a valid profile, and no profiles are configured',
+        );
+      }
+      profile = this.state.spec.profiles[profileId];
+      const allowsWorkspaceAttr = (profile.workspaces?.length ?? 0) > 1;
+      if (b.attrs.workspace !== undefined && !allowsWorkspaceAttr) {
+        throw new Error(
+          `strictProfiles forbids attribute workspace on <swarm-add> for profile "${profileId}" (only allowed when the profile declares multiple workspaces)`,
+        );
+      }
+    } else if (profileId) {
+      profile = this.state.spec.profiles?.[profileId];
+      if (!profile) throw new Error(`unknown swarm profile "${profileId}"`);
+    }
     const prior = this.state.members[name];
     if (prior && prior.state !== 'killed') throw new Error(`${name} is already a member`);
     const live = Object.values(this.state.members).filter((m) => m.name !== COORDINATOR && m.state !== 'killed');
@@ -702,10 +735,26 @@ export class SwarmRuntime {
     const raw = (b.attrs.engine ?? '').trim();
     const target = raw ? workerTarget(raw) : undefined;
     const run = workerRun(b.attrs);
+    const baseEngine = (target?.engine ?? profile?.engine ?? coordinator.engine) as EngineType;
+    const resolvedModel = run.model ?? target?.model ?? profile?.model;
+    const resolvedAcpAgent = target?.acpAgent ?? profile?.acpAgent;
+    const resolvedA2aAgent = target?.a2aAgent ?? profile?.a2aAgent;
     // A model named apart from the engine is the worker's, and the engine list holds it as one named with it.
-    const allowedAs = run.model
-      ? { ...(target ?? { engine: coordinator.engine as EngineType }), model: run.model }
-      : target;
+    const allowedAs = resolvedModel
+      ? {
+          engine: baseEngine,
+          model: resolvedModel,
+          ...(resolvedAcpAgent ? { acpAgent: resolvedAcpAgent } : {}),
+          ...(resolvedA2aAgent ? { a2aAgent: resolvedA2aAgent } : {}),
+        }
+      : target ??
+        (profile
+          ? {
+              engine: profile.engine,
+              ...(resolvedAcpAgent ? { acpAgent: resolvedAcpAgent } : {}),
+              ...(resolvedA2aAgent ? { a2aAgent: resolvedA2aAgent } : {}),
+            }
+          : undefined);
     if (allowedAs && !engineAllowed(allowedAs, this.state.spec.engines)) {
       throw new Error(`this swarm's workers run only on ${this.state.spec.engines!.join(', ')}`);
     }
@@ -715,26 +764,58 @@ export class SwarmRuntime {
         `mode="${run.mode}" runs on ${run.source}, and this swarm's workers run only on ${this.state.spec.engines!.join(', ')}`,
       );
     }
-    const engine = target?.engine ?? coordinator.engine;
+    if (profile?.fallbackEngines?.length && this.state.spec.engines?.length) {
+      for (const fb of profile.fallbackEngines) {
+        if (!engineAllowed(workerTarget(fb), this.state.spec.engines)) {
+          throw new Error(
+            `profile "${profileId}" fallbackEngine "${fb}" is not allowed by swarm.engines (${this.state.spec.engines.join(', ')})`,
+          );
+        }
+      }
+    }
+    const engine = baseEngine;
+    const sameWorkerIdentity =
+      !strict && prior !== undefined && prior.profile === profileId && prior.engine === engine;
     const roAttr = b.attrs['read-only'] ?? b.attrs.readonly;
-    const wsAttr = (b.attrs.workspace ?? '').trim().toLowerCase();
+    const explicitWs = (b.attrs.workspace ?? '').trim().toLowerCase();
+    const defaultWs = profile?.workspace ?? profile?.workspaces?.[0] ?? '';
+    if (!explicitWs && defaultWs === 'author') {
+      throw new Error(`profile "${profileId}" requires workspace="<author>"`);
+    }
+    const wsAttr = explicitWs || (defaultWs === 'inherit' || defaultWs === 'worktree' ? defaultWs : '');
+    const wsKind: SwarmWorkspace['kind'] =
+      wsAttr === 'inherit'
+        ? 'inherit'
+        : wsAttr && wsAttr !== 'worktree'
+          ? 'author'
+          : engine === 'a2a'
+            ? 'inherit'
+            : 'worktree';
+    const allowedWs = profile?.workspaces ?? (profile?.workspace ? [profile.workspace] : undefined);
+    if (allowedWs && !allowedWs.includes(wsKind)) {
+      throw new Error(
+        `profile "${profileId}" does not allow workspace "${wsKind}" (allowed: ${allowedWs.join(', ')})`,
+      );
+    }
+    const profileReadOnly =
+      profile?.sandboxMode !== undefined ? profile.sandboxMode === 'read-only' : strict ? true : undefined;
     let readOnly = roAttr === undefined ? undefined : roAttr === 'true' || roAttr === '';
     let workspace: SwarmWorkspace;
     const session = workerSessionName(this.state.coordinator, name);
     if (wsAttr === 'inherit') {
       // Sharing the coordinator's directory, a worker reads only unless told it may write; under a
       // read-only coordinator it never writes there.
-      readOnly = coordinator.readOnly ? true : (readOnly ?? true);
+      readOnly = coordinator.readOnly ? true : (profileReadOnly ?? readOnly ?? true);
       workspace = { kind: 'inherit', cwd: this.state.cwd };
     } else if (wsAttr && wsAttr !== 'worktree') {
       const author = this.live(wsAttr);
       if (!author?.workspace.worktree) throw new Error(`workspace="${wsAttr}" names no worker with a worktree`);
       workspace = { kind: 'author', cwd: author.workspace.cwd, author: author.name };
-      readOnly = readOnly ?? true;
+      readOnly = coordinator.readOnly ? true : (profileReadOnly ?? readOnly ?? true);
     } else if (engine === 'a2a') {
       // A remote agent works where it runs: no worktree here, nothing to land.
       workspace = { kind: 'inherit', cwd: this.state.cwd };
-      readOnly = readOnly ?? false;
+      readOnly = coordinator.readOnly ? true : (profileReadOnly ?? readOnly ?? false);
     } else {
       const repo = await repoState(this.state.cwd);
       if (!repo) {
@@ -742,8 +823,15 @@ export class SwarmRuntime {
           `${this.state.cwd} is not in a git repository with a commit, so a worker cannot have a worktree; commit first, or add it with workspace="inherit"`,
         );
       }
-      const branch = prior?.workspace.branch ?? `clawo/swarm-${this.id}/${name}`;
-      const worktree = path.join(os.homedir(), '.claw-orchestrator', 'worktrees', `swarm-${this.id}-${name}`);
+      const branch =
+        sameWorkerIdentity && prior?.workspace.branch
+          ? prior.workspace.branch
+          : prior
+            ? `clawo/swarm-${this.id}/${name}-${Date.now().toString(36)}`
+            : `clawo/swarm-${this.id}/${name}`;
+      const worktreesRoot =
+        process.env.CLAWO_WORKTREES_DIR || path.join(os.homedir(), '.claw-orchestrator', 'worktrees');
+      const worktree = path.join(worktreesRoot, `swarm-${this.id}-${name}`);
       const made = await addWorkerWorktree({
         repo: repo.repo,
         cwd: this.state.cwd,
@@ -752,7 +840,7 @@ export class SwarmRuntime {
         baseSha: repo.head,
       });
       workspace = { kind: 'worktree', cwd: made.cwd, repo: repo.repo, worktree, branch, baseSha: repo.head };
-      readOnly = readOnly ?? false;
+      readOnly = coordinator.readOnly ? true : (profileReadOnly ?? readOnly ?? false);
       if (repo.dirty.length && !made.resumed) {
         this.post(
           'orchestrator',
@@ -763,28 +851,26 @@ export class SwarmRuntime {
       }
     }
     const now = new Date().toISOString();
+    const resolvedEffort = run.effort ?? profile?.effort;
     const member: SwarmMember = {
       name,
       session,
+      ...(profileId ? { profile: profileId } : {}),
       engine,
-      ...(run.model
-        ? { model: run.model }
-        : target?.model
-          ? { model: target.model }
-          : !target
-            ? coordinatorModel(coordinator)
-            : {}),
+      ...(resolvedModel ? { model: resolvedModel } : !target && !profile ? coordinatorModel(coordinator) : {}),
+      ...(resolvedAcpAgent ? { acpAgent: resolvedAcpAgent } : {}),
+      ...(resolvedA2aAgent ? { a2aAgent: resolvedA2aAgent } : {}),
       ...(raw ? { target: raw } : {}),
-      ...(run.effort ? { effort: run.effort } : {}),
+      ...(resolvedEffort ? { effort: resolvedEffort } : {}),
       ...(run.mode ? { mode: run.mode } : {}),
       ...(run.command ? { command: run.command } : {}),
       workspace,
       readOnly: !!readOnly,
       state: 'idle',
-      ...(prior?.resumeId ? { resumeId: prior.resumeId } : {}),
-      turns: prior?.turns ?? 0,
+      ...(sameWorkerIdentity && prior?.resumeId ? { resumeId: prior.resumeId } : {}),
+      turns: sameWorkerIdentity ? (prior?.turns ?? 0) : 0,
       errors: 0,
-      landed: prior?.landed ?? [],
+      landed: sameWorkerIdentity ? (prior?.landed ?? []) : [],
       briefed: false,
       addedAt: now,
     };
@@ -794,7 +880,7 @@ export class SwarmRuntime {
       await this.host.startWorker(this.state, member);
     } catch (err) {
       member.state = 'killed';
-      if (workspace.kind === 'worktree' && workspace.repo && workspace.worktree && !prior) {
+      if (workspace.kind === 'worktree' && workspace.repo && workspace.worktree && !sameWorkerIdentity) {
         await removeWorktree(workspace.repo, workspace.worktree).catch(() => undefined);
       }
       this.save();

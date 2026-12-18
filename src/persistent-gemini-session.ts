@@ -125,10 +125,12 @@ export class PersistentGeminiSession extends BaseOneShotSession {
       const proc = spawnEngine(this.engineBin, args, {
         launcher: this.options.launcher,
         cwd: this.options.cwd,
-        env: { ...process.env },
+        env: this._buildSpawnEnv(),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       this.currentProc = proc;
+      proc.stdin?.on('error', () => {});
+      proc.stdin?.end();
 
       const timer = setTimeout(() => {
         if (!settled) {

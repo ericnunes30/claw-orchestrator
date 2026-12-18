@@ -24,6 +24,8 @@ export interface GrokAcpCallOptions {
   cwd?: string;
   /** The argv prefix the session runs grok under (`SessionConfig.launcher`). */
   launcher?: readonly string[];
+  /** Process environment forwarded to `grok agent stdio`. */
+  env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
 }
 
@@ -48,7 +50,7 @@ export function grokAcpCall(
     const proc = spawnEngine(bin, ['agent', 'stdio'], {
       launcher: opts.launcher,
       cwd: opts.cwd,
-      env: { ...process.env },
+      env: opts.env ?? { ...process.env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const finish = (err: Error | null, value?: unknown): void => {

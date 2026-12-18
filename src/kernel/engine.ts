@@ -59,6 +59,7 @@ import { agentSpecProblems } from './agent-spec.js';
 import { normalizePermissionLimits, type PermissionLimits } from './limits.js';
 import { sanitizeCwd } from '../validation.js';
 import type { EngineType } from '../types.js';
+import { normalizeMcpServers, type McpServers } from '../mcp-servers.js';
 import { createConsoleLogger, type Logger } from '../logger.js';
 import {
   compareContracts,
@@ -133,6 +134,7 @@ import {
   type NodeKind,
   type NodeRecord,
   type NodeSpec,
+  type NodeUsage,
   type RunOutcome,
   type RunRecord,
   type RunResume,
@@ -265,6 +267,90 @@ export interface NodeResult {
   data?: unknown;
   /** The node's validated structured output (`NodeRecord.structured`); absent clears the last visit's. */
   structured?: unknown;
+  /** Structured token/cost usage for this node execution, when reported. */
+  usage?: NodeUsage;
+}
+
+/**
+ * In-memory per-node / per-agent / per-profile runtime overrides (`StartOptions.nodeOverrides`).
+ * Never serialized into `spec.json`, `run.json`, or `events.jsonl`.
+ */
+export interface NodeRuntimeOverride {
+  env?: Record<string, string>;
+  files?: Record<string, string>;
+  mcpServers?: McpServers;
+}
+
+export function mergeNodeRuntimeOverrides(
+  ...overrides: Array<NodeRuntimeOverride | undefined>
+): NodeRuntimeOverride | undefined {
+  const env: Record<string, string> = {};
+  const files: Record<string, string> = {};
+  const mcpServers: McpServers = {};
+  let hasEnv = false;
+  let hasFiles = false;
+  let hasMcp = false;
+  for (const ov of overrides) {
+    if (!ov) continue;
+    if (ov.env) {
+      for (const [k, v] of Object.entries(ov.env)) {
+        if (typeof v === 'string') {
+          env[k] = v;
+          hasEnv = true;
+        }
+      }
+    }
+    if (ov.files) {
+      for (const [k, v] of Object.entries(ov.files)) {
+        if (typeof v === 'string') {
+          files[k] = v;
+          hasFiles = true;
+        }
+      }
+    }
+    if (ov.mcpServers) {
+      for (const [k, v] of Object.entries(ov.mcpServers)) {
+        mcpServers[k] = v;
+        hasMcp = true;
+      }
+    }
+  }
+  if (!hasEnv && !hasFiles && !hasMcp) return undefined;
+  return {
+    ...(hasEnv ? { env } : {}),
+    ...(hasFiles ? { files } : {}),
+    ...(hasMcp ? { mcpServers } : {}),
+  };
+}
+
+export function resolveNodeRuntimeOverride(
+  ctx: NodeContext,
+  keys: string[],
+  baseMcpServers?: McpServers,
+): NodeRuntimeOverride | undefined {
+  const lookups = keys.map((k) => ctx.getNodeOverride?.(k) ?? ctx.nodeOverrides?.[k]);
+  const base: NodeRuntimeOverride | undefined = baseMcpServers ? { mcpServers: baseMcpServers } : undefined;
+  return mergeNodeRuntimeOverrides(base, ...lookups);
+}
+
+export function addNodeUsage(total: NodeUsage | undefined, next: NodeUsage | undefined): NodeUsage | undefined {
+  if (!next) return total;
+  const base: NodeUsage = total ?? {
+    costUsd: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  };
+  return {
+    costUsd: Math.round((base.costUsd + (next.costUsd || 0)) * 10000) / 10000,
+    inputTokens: base.inputTokens + (next.inputTokens || 0),
+    outputTokens: base.outputTokens + (next.outputTokens || 0),
+    reasoningTokens: base.reasoningTokens + (next.reasoningTokens || 0),
+    cacheReadTokens: base.cacheReadTokens + (next.cacheReadTokens || 0),
+    cacheWriteTokens: base.cacheWriteTokens + (next.cacheWriteTokens || 0),
+  };
 }
 
 export interface NodeContext {
@@ -334,6 +420,10 @@ export interface NodeContext {
   runContract?: AcceptanceContract;
   /** In-memory values the spec deliberately does not carry. Never persisted. */
   secrets: Record<string, unknown>;
+  /** In-memory per-node / per-agent / per-profile overrides (`StartOptions.nodeOverrides`). Never persisted. */
+  nodeOverrides?: Record<string, NodeRuntimeOverride>;
+  /** Convenience lookup for a runtime override by node id, agent name, or profile id. */
+  getNodeOverride?(key: string): NodeRuntimeOverride | undefined;
   /** `StartOptions.tag` for the start that launched this node, when one was given. */
   tag?: string;
   /**
@@ -505,6 +595,8 @@ interface RunHandle {
   inflight: Set<Promise<unknown>>;
   /** Never written anywhere; dies with the process, as intended. */
   secrets: Record<string, unknown>;
+  /** Never written anywhere; dies with the process, as intended. */
+  nodeOverrides: Record<string, NodeRuntimeOverride>;
   /** Resolves when a parked human_gate is answered, with what the user said with the answer. */
   gate?: { resolve: (approved: boolean, comment?: string) => void };
   done: Promise<RunRecord>;
@@ -542,6 +634,11 @@ export interface StartOptions {
    * them again rather than reading them back, which is the point.
    */
   secrets?: Record<string, unknown>;
+  /**
+   * Per-node, per-agent, or per-profile runtime overrides (`env`, `files`, `mcpServers`).
+   * Held strictly in memory like `secrets` and never persisted to disk.
+   */
+  nodeOverrides?: Record<string, NodeRuntimeOverride>;
   /**
    * The tests as a parent run found them. A subflow child shares its parent's
    * tree, so a snapshot of its own, taken mid-run, would record the parent's
@@ -1007,15 +1104,18 @@ const positiveInt = (v: unknown, max = Number.MAX_SAFE_INTEGER): boolean =>
 function primitiveProblem(node: NodeSpec): string | undefined {
   switch (node.kind) {
     case 'agent':
+      if (node.mcpServers !== undefined) normalizeMcpServers(node.mcpServers);
       return memberProblem(node, '') ?? schemaProblem(node.jsonSchema, '');
     case 'council':
       for (const a of node.agents ?? []) {
+        if (a.mcpServers !== undefined) normalizeMcpServers(a.mcpServers);
         const m = memberProblem(a, `agent '${a.name}': `);
         if (m) return m;
       }
       return undefined;
     case 'fanout':
       for (const a of node.agents ?? []) {
+        if (a.mcpServers !== undefined) normalizeMcpServers(a.mcpServers);
         const m =
           a.objective !== undefined
             ? goalCommandProblem(a, goalSessionEngine(a.engine))
@@ -1040,6 +1140,7 @@ function primitiveProblem(node: NodeSpec): string | undefined {
         return 'agent.prompt must be a non-empty prompt template';
       }
       if (node.agent.engine === 'custom') return 'a map agent cannot run on a custom engine';
+      if (node.agent.mcpServers !== undefined) normalizeMcpServers(node.agent.mcpServers);
       const member = memberProblem(node.agent, 'agent.');
       if (member) return member;
       if (node.agent.workspace !== undefined && node.agent.workspace !== 'worktree') {
@@ -1072,6 +1173,7 @@ function primitiveProblem(node: NodeSpec): string | undefined {
       if (node.coordinator?.mode !== undefined || node.coordinator?.command !== undefined) {
         return 'a swarm coordinator runs its own turns; give a worker a mode or command (<swarm-add mode command>)';
       }
+      if (node.coordinator?.mcpServers !== undefined) normalizeMcpServers(node.coordinator.mcpServers);
       try {
         normalizeSwarm(node.swarm ?? {});
       } catch (err) {
@@ -1083,10 +1185,14 @@ function primitiveProblem(node: NodeSpec): string | undefined {
       if (node.candidates !== undefined && (typeof node.candidates !== 'string' || !node.candidates)) {
         return 'candidates must name a fanout node';
       }
+      if (node.fixer?.mcpServers !== undefined) normalizeMcpServers(node.fixer.mcpServers);
       if (node.select !== undefined && node.candidates === undefined) return 'select needs candidates';
       const judges = node.select?.judges;
       if (judges !== undefined) {
         if (!Array.isArray(judges) || judges.length === 0) return 'select.judges must be a non-empty list';
+        for (const j of judges) {
+          if (typeof j === 'object' && j !== null && j.mcpServers !== undefined) normalizeMcpServers(j.mcpServers);
+        }
         if (judges.some((j) => !j || typeof j !== 'object' || j.engine === 'custom')) {
           return 'select.judges must be engine bindings ({ engine, model }), not custom engines';
         }
@@ -1268,6 +1374,8 @@ export class RunKernel extends EventEmitter {
    * given them again.
    */
   private readonly _secrets = new Map<string, Record<string, unknown>>();
+  /** Per-run node/agent/profile overrides, in memory only. Never persisted. */
+  private readonly _nodeOverrides = new Map<string, Record<string, NodeRuntimeOverride>>();
   /** Caller label for the most recent start of each run. */
   private readonly _tags = new Map<string, string>();
 
@@ -1374,6 +1482,9 @@ export class RunKernel extends EventEmitter {
       if (opts.secrets && Object.keys(opts.secrets).length > 0) {
         throw new Error('An agent-written workflow was refused: it runs with no secrets');
       }
+      if (opts.nodeOverrides && Object.keys(opts.nodeOverrides).length > 0) {
+        throw new Error('An agent-written workflow was refused: it runs with no nodeOverrides');
+      }
     }
     if (opts.parentSession !== undefined && (typeof opts.parentSession !== 'string' || !opts.parentSession.trim())) {
       throw new Error('StartOptions.parentSession must name a session');
@@ -1454,6 +1565,7 @@ export class RunKernel extends EventEmitter {
     if (selfAssessed) record.selfAssessed = selfAssessed;
 
     if (opts.secrets) this._secrets.set(runId, opts.secrets);
+    if (opts.nodeOverrides) this._nodeOverrides.set(runId, opts.nodeOverrides);
     if (opts.tag) this._tags.set(runId, opts.tag);
     // A run id may be reused once its previous run is gone — a failed start
     // frees it. But two live runs with the same id in one process would write
@@ -1500,6 +1612,7 @@ export class RunKernel extends EventEmitter {
     opts: {
       restart?: boolean;
       secrets?: Record<string, unknown>;
+      nodeOverrides?: Record<string, NodeRuntimeOverride>;
       tag?: string;
       /**
        * The run contract as the caller holds it now. Never applied: the run is
@@ -1513,6 +1626,7 @@ export class RunKernel extends EventEmitter {
     } = {},
   ): Promise<RunRecord> {
     if (opts.secrets) this._secrets.set(runId, opts.secrets);
+    if (opts.nodeOverrides) this._nodeOverrides.set(runId, opts.nodeOverrides);
     if (opts.tag) this._tags.set(runId, opts.tag);
     if (this.live.has(runId)) {
       const existing = loadRun(runId);
@@ -1702,6 +1816,7 @@ export class RunKernel extends EventEmitter {
       steer: [],
       inflight: new Set(),
       secrets: {},
+      nodeOverrides: {},
       handles: new Map(),
       done: Promise.resolve(txn.record),
     };
@@ -1901,6 +2016,7 @@ export class RunKernel extends EventEmitter {
     // throws for a run that no longer exists as well as for one someone else
     // owns, and forgetting the credentials is right in both cases.)
     this._secrets.delete(runId);
+    this._nodeOverrides.delete(runId);
     this._tags.delete(runId);
     if (!claimed) return false;
     deleteRunDir(runId, this.logger);
@@ -1971,6 +2087,7 @@ export class RunKernel extends EventEmitter {
       tag: this._tags.get(runId),
       inflight: new Set(),
       secrets: this._secrets.get(runId) ?? {},
+      nodeOverrides: this._nodeOverrides.get(runId) ?? {},
       handles: new Map(),
       done: Promise.resolve(txn.record),
     };
@@ -2042,10 +2159,14 @@ export class RunKernel extends EventEmitter {
             execution ?? (state === 'completed' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'failed');
         }
       },
-      [{ ts, type: 'run_state', state, outcome, error }],
+      [{ ts, type: 'run_state', state, outcome, error, ...(txn.record.usage ? { usage: txn.record.usage } : {}) }],
     );
     if (!ok) return false;
-    if (terminal) this._recordOutcome(txn.record);
+    if (terminal) {
+      this._recordOutcome(txn.record);
+      this._secrets.delete(txn.guard.runId);
+      this._nodeOverrides.delete(txn.guard.runId);
+    }
     // A run that owns its forum is done with the spool; the store keeps the
     // forum, and a restart or a later post puts the spool back from it.
     if (terminal && runForum(txn.record).id === txn.guard.runId) {
@@ -2140,6 +2261,8 @@ export class RunKernel extends EventEmitter {
     extra: { attempt?: number; error?: string } = {},
   ): boolean {
     const ts = new Date().toISOString();
+    const terminal = state === 'succeeded' || state === 'failed' || state === 'skipped' || state === 'cancelled';
+    const nodeUsage = terminal ? handle.txn.record.nodes[nodeId]?.usage : undefined;
     return handle.txn.apply(
       (draft) => {
         const node = draft.nodes[nodeId];
@@ -2148,14 +2271,14 @@ export class RunKernel extends EventEmitter {
         if (extra.attempt !== undefined) node.attempts = extra.attempt;
         if (extra.error) node.error = extra.error;
         if (state === 'running') node.startedAt = ts;
-        if (state === 'succeeded' || state === 'failed' || state === 'skipped' || state === 'cancelled') {
+        if (terminal) {
           node.endedAt = ts;
           node.interrupted = undefined;
         }
         draft.currentNode = nodeId;
         draft.updatedAt = ts;
       },
-      [{ ts, type: 'node_state', node: nodeId, state, ...extra }],
+      [{ ts, type: 'node_state', node: nodeId, state, ...extra, ...(nodeUsage ? { usage: nodeUsage } : {}) }],
     );
   }
 
@@ -2538,6 +2661,8 @@ export class RunKernel extends EventEmitter {
             draft.updatedAt = new Date().toISOString();
           }),
         secrets: handle.secrets,
+        nodeOverrides: handle.nodeOverrides,
+        getNodeOverride: (key: string) => handle.nodeOverrides[key],
         tag: handle.tag,
         setChild: (childRunId) => {
           txn.apply((draft) => {
@@ -2745,6 +2870,10 @@ export class RunKernel extends EventEmitter {
         else delete node.structured;
         if (result.childRunId) node.childRunId = result.childRunId;
         if (typeof result.costUsd === 'number') draft.costUsd = (draft.costUsd ?? 0) + result.costUsd;
+        if (result.usage) {
+          node.usage = result.usage;
+          draft.usage = addNodeUsage(draft.usage, result.usage);
+        }
         if (result.consensusVotes?.length) {
           draft.consensusVotes = [...(draft.consensusVotes ?? []), ...result.consensusVotes];
         }

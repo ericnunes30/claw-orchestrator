@@ -1,0 +1,19 @@
+{
+  "id": "gemini-acp",
+  "tier": "community",
+  "description": "Google Gemini CLI served over the Agent Client Protocol (`gemini --experimental-acp`): one long-lived gemini process per session. Start with engine 'acp'; for print-mode turns use engine 'gemini'.",
+  "provenance": {
+    "maintainer": "factory-ai",
+    "verifiedAgainst": "0.74.1",
+    "verifiedOn": "2026-12-18",
+    "sourceUrl": "https://github.com/google-gemini/gemini-cli"
+  },
+  "acp": {
+    "name": "gemini-acp",
+    "command": "gemini",
+    "commandEnv": "GEMINI_ACP_BIN",
+    "args": ["--experimental-acp"],
+    "contextWindow": 1000000,
+    "usage": "turn"
+  }
+}

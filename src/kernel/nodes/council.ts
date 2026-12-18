@@ -15,7 +15,7 @@
  * themselves never come from a post: they are read from each seat's own reply.
  */
 
-import type { NodeContext, NodeResult, SteerEntry } from '../engine.js';
+import { resolveNodeRuntimeOverride, type NodeContext, type NodeResult, type SteerEntry } from '../engine.js';
 import { parseConsensusWithSource, stripConsensusTags } from '../../consensus.js';
 import { councilHistoryEntries } from '../../council.js';
 import { DEFAULT_MAX_ROUNDS } from '../../constants.js';
@@ -59,24 +59,34 @@ export async function executeCouncilNode(node: NodeSpec, ctx: NodeContext): Prom
   const council = new Council(
     {
       runId: ctx.runId,
-      agents: spec.agents.map((a) => ({
-        name: a.name,
-        emoji: a.emoji ?? '',
-        persona: a.persona ?? a.prompt ?? '',
-        engine: a.engine,
-        model: a.model,
-        acpAgent: a.acpAgent,
-        a2aAgent: a.a2aAgent,
-        baseUrl: a.baseUrl,
-        permissionMode: a.permissionMode as never,
-        sandboxMode: a.sandboxMode,
-        effort: a.effort as never,
-        ultracode: a.ultracode,
-        ...(a.fallbackEngines?.length ? { fallbackEngines: a.fallbackEngines } : {}),
-        ...(a.mode !== undefined ? { mode: a.mode } : {}),
-        ...(a.command !== undefined ? { command: a.command } : {}),
-        customEngine: customEngines[a.name] as never,
-      })),
+      agents: spec.agents.map((a) => {
+        const override = resolveNodeRuntimeOverride(
+          ctx,
+          [spec.id, `${spec.id}.${a.name}`, `${spec.id}:${a.name}`, a.name],
+          a.mcpServers,
+        );
+        return {
+          name: a.name,
+          emoji: a.emoji ?? '',
+          persona: a.persona ?? a.prompt ?? '',
+          engine: a.engine,
+          model: a.model,
+          acpAgent: a.acpAgent,
+          a2aAgent: a.a2aAgent,
+          baseUrl: a.baseUrl,
+          permissionMode: a.permissionMode as never,
+          sandboxMode: a.sandboxMode,
+          effort: a.effort as never,
+          ultracode: a.ultracode,
+          ...(a.fallbackEngines?.length ? { fallbackEngines: a.fallbackEngines } : {}),
+          ...(a.mode !== undefined ? { mode: a.mode } : {}),
+          ...(a.command !== undefined ? { command: a.command } : {}),
+          ...(override?.mcpServers ? { mcpServers: override.mcpServers } : {}),
+          ...(override?.env ? { env: override.env } : {}),
+          ...(override?.files ? { files: override.files } : {}),
+          customEngine: customEngines[a.name] as never,
+        };
+      }),
       maxRounds,
       projectDir: spec.projectDir || ctx.cwd,
       agentTimeoutMs: spec.agentTimeoutMs ?? spec.timeoutMs,

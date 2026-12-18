@@ -2,7 +2,14 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { OUTPUT_PREVIEW_CHARS, type NodeContext, type NodeResult, type SteerEntry } from '../engine.js';
+import {
+  OUTPUT_PREVIEW_CHARS,
+  resolveNodeRuntimeOverride,
+  type NodeContext,
+  type NodeResult,
+  type SteerEntry,
+} from '../engine.js';
+import { knownVersionOfEngine } from '../../provenance.js';
 import { runAgentStep } from '../agent-step.js';
 import { readNodeOutput, runDir } from '../store.js';
 import type { AgentNode, NodeSpec } from '../types.js';
@@ -374,6 +381,7 @@ async function runAgentNode(
     ]);
   if (refused) return { ok: false, error: `agent node '${spec.id}': ${refused}` };
   const held = heldPermissions(spec, spec.engine, limits);
+  const override = resolveNodeRuntimeOverride(ctx, [spec.id], spec.mcpServers);
   const cwd = spec.cwd || ctx.cwd;
 
   // A steer the forum brief shows whole (the user's post) is not repeated after it.
@@ -454,6 +462,9 @@ async function runAgentNode(
       // What is left of the run's cap, as the session's own: the session
       // manager refuses a turn once its spend reaches it.
       ...(ctx.budgetUsd !== undefined ? { maxBudgetUsd: ctx.budgetUsd } : {}),
+      ...(override?.mcpServers ? { mcpServers: override.mcpServers } : {}),
+      ...(override?.env ? { env: override.env } : {}),
+      ...(override?.files ? { files: override.files } : {}),
       permissionMode: held.permissionMode as never,
     },
   });
@@ -499,11 +510,29 @@ async function runAgentNode(
 
   // The ASKs this agent left open, or that name it, said in its result, so a later node and whoever reads the run see them.
   const asks = ctx.forum.exposed ? openAsksNote(ctx.forum.id, [ctx.forum.self ?? spec.id]) : undefined;
+  const ok = result.ok && !structuredError && !mergeError;
+  const error = result.error ?? (structuredError ? `no structured output: ${structuredError}` : mergeError);
+  if (result.usage) {
+    const engineName = result.engine ?? spec.engine;
+    const cliVersion = engineName ? knownVersionOfEngine(engineName) : undefined;
+    ctx.emit({
+      ts: new Date().toISOString(),
+      type: 'node_turn',
+      node: spec.id,
+      ...(engineName ? { engine: engineName } : {}),
+      ...(result.model ?? spec.model ? { model: result.model ?? spec.model } : {}),
+      ...(cliVersion ? { cliVersion } : {}),
+      usage: result.usage,
+      text: result.output,
+      errors: error ? [error] : [],
+    });
+  }
   return {
-    ok: result.ok && !structuredError && !mergeError,
+    ok,
     output: asks?.note ? result.output + asks.note : result.output,
-    error: result.error ?? (structuredError ? `no structured output: ${structuredError}` : mergeError),
+    error,
     costUsd: result.costUsd,
+    ...(result.usage ? { usage: result.usage } : {}),
     ...(structured !== undefined ? { structured } : {}),
     ...(asks?.openAsks.length ? { data: { forum: { openAsks: asks.openAsks } } } : {}),
   };

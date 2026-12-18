@@ -9,13 +9,21 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { NodeContext, NodeResult, RunKernel } from '../engine.js';
+import {
+  addNodeUsage,
+  resolveNodeRuntimeOverride,
+  type NodeContext,
+  type NodeResult,
+  type RunKernel,
+} from '../engine.js';
+import { knownVersionOfEngine } from '../../provenance.js';
 import {
   isTerminalRunState,
   type FanoutAgentSpec,
   type FanoutNode,
   type GoalNode,
   type NodeSpec,
+  type NodeUsage,
   type RunRecord,
 } from '../types.js';
 import type { FanoutAgentResult, FanoutSession } from '../../fanout.js';
@@ -293,12 +301,45 @@ async function runAgents(
     : undefined;
   const forumNote = asks?.note ?? '';
 
+  let totalUsage: NodeUsage | undefined;
+  for (const r of results) {
+    const rUsage: NodeUsage | undefined = r.usage ?? (
+      typeof r.costUsd === 'number'
+        ? {
+            costUsd: r.costUsd,
+            inputTokens: 0,
+            outputTokens: 0,
+            reasoningTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+          }
+        : undefined
+    );
+    if (rUsage) {
+      totalUsage = addNodeUsage(totalUsage, rUsage);
+      const cliVersion = knownVersionOfEngine(r.engine);
+      ctx.emit({
+        ts: new Date().toISOString(),
+        type: 'node_turn',
+        node: spec.id,
+        agent: r.agent,
+        engine: r.engine,
+        ...(r.model ? { model: r.model } : {}),
+        ...(cliVersion ? { cliVersion } : {}),
+        usage: rUsage,
+        text: r.output,
+        errors: r.error ? [r.error] : [],
+      });
+    }
+  }
+
   return {
     ok: turns?.status !== 'error' && failures.length < results.length,
     output: body + forumNote,
     error: failures.length > 0 ? `${failures.length}/${results.length} agent(s) failed` : undefined,
     // What the agents and the synthesis spent, so the run's cost includes it.
     costUsd,
+    ...(totalUsage ? { usage: totalUsage } : {}),
     data: {
       task: spec.prompt,
       agentCount: spec.agents.length,
@@ -377,12 +418,25 @@ async function runGoalAgent(
     // Its name on the forum: the agent's, after the prefix of a run bound under one (a subflow's).
     const member = forum ? memberNameFor(forum, a.name) : a.name;
     const prev = existing ? loadRun(existing) : undefined;
+    const goalOverride = resolveNodeRuntimeOverride(
+      ctx,
+      [spec.id, `${spec.id}.${a.name}`, `${spec.id}:${a.name}`, a.name],
+      a.mcpServers,
+    );
+    const childOverrides =
+      goalOverride || ctx.nodeOverrides
+        ? { ...(ctx.nodeOverrides ?? {}), ...(goalOverride ? { goal: goalOverride } : {}) }
+        : undefined;
     if (existing && prev) {
       // A finished goal run is taken up again, on its thread, when the forum has
       // posts that name its agent and that it has not seen; otherwise its result
       // stands, as a resume of a finished run returns it.
       const news = !!forum && isTerminalRunState(prev.state) && unreadFor(forum.runId, member).length > 0;
-      record = await kernel.resume(existing, { secrets: ctx.secrets, ...(news ? { restart: true } : {}) });
+      record = await kernel.resume(existing, {
+        secrets: ctx.secrets,
+        ...(childOverrides ? { nodeOverrides: childOverrides } : {}),
+        ...(news ? { restart: true } : {}),
+      });
     } else {
       // A goal is held to what the session the run is for may do: its sandbox, and its denied tools.
       const limits = ctx.record.permissionLimits;
@@ -435,6 +489,7 @@ async function runGoalAgent(
         {
           cwd,
           secrets: ctx.secrets,
+          ...(childOverrides ? { nodeOverrides: childOverrides } : {}),
           ...(forum ? { forum: { runId: forum.runId, agent: member } } : {}),
           // The session that started the parent run counts this one in its tree too.
           ...(ctx.parentSession ? { parentSession: ctx.parentSession } : {}),
@@ -518,31 +573,41 @@ async function runTurnAgents(
       sessionPrefix: `${ctx.runId}-${spec.id}-v${ctx.record.nodes[spec.id]?.visits ?? 1}a${ctx.attempt}`,
       task: spec.prompt,
       projectDir,
-      agents: agents.map((a) => ({
-        name: a.name,
-        engine: a.engine,
-        model: a.model,
-        effort: a.effort,
-        acpAgent: a.acpAgent,
-        a2aAgent: a.a2aAgent,
-        prompt: a.prompt,
-        persona: a.persona,
-        cwd: a.cwd,
-        baseUrl: a.baseUrl,
-        permissionMode: a.permissionMode as never,
-        sandboxMode: a.sandboxMode,
-        ...(a.allowedTools?.length ? { allowedTools: a.allowedTools } : {}),
-        ...(a.disallowedTools?.length ? { disallowedTools: a.disallowedTools } : {}),
-        ...(a.fallbackEngines?.length ? { fallbackEngines: a.fallbackEngines } : {}),
-        ...(a.ultracode ? { ultracode: true } : {}),
-        ...(a.mode !== undefined ? { mode: a.mode } : {}),
-        ...(a.command !== undefined ? { command: a.command } : {}),
-        // Read already (`prepareAgents`): the schema's JSON text.
-        ...(typeof a.jsonSchema === 'string' ? { jsonSchema: a.jsonSchema } : {}),
-        // Credentials never travel in the spec; they arrive through the
-        // in-memory side channel keyed by agent name.
-        customEngine: customEngines[a.name] as never,
-      })),
+      agents: agents.map((a) => {
+        const override = resolveNodeRuntimeOverride(
+          ctx,
+          [spec.id, `${spec.id}.${a.name}`, `${spec.id}:${a.name}`, a.name],
+          a.mcpServers,
+        );
+        return {
+          name: a.name,
+          engine: a.engine,
+          model: a.model,
+          effort: a.effort,
+          acpAgent: a.acpAgent,
+          a2aAgent: a.a2aAgent,
+          prompt: a.prompt,
+          persona: a.persona,
+          cwd: a.cwd,
+          baseUrl: a.baseUrl,
+          permissionMode: a.permissionMode as never,
+          sandboxMode: a.sandboxMode,
+          ...(a.allowedTools?.length ? { allowedTools: a.allowedTools } : {}),
+          ...(a.disallowedTools?.length ? { disallowedTools: a.disallowedTools } : {}),
+          ...(a.fallbackEngines?.length ? { fallbackEngines: a.fallbackEngines } : {}),
+          ...(a.ultracode ? { ultracode: true } : {}),
+          ...(a.mode !== undefined ? { mode: a.mode } : {}),
+          ...(a.command !== undefined ? { command: a.command } : {}),
+          // Read already (`prepareAgents`): the schema's JSON text.
+          ...(typeof a.jsonSchema === 'string' ? { jsonSchema: a.jsonSchema } : {}),
+          // Credentials never travel in the spec; they arrive through the
+          // in-memory side channel keyed by agent name.
+          customEngine: customEngines[a.name] as never,
+          ...(override?.mcpServers ? { mcpServers: override.mcpServers } : {}),
+          ...(override?.env ? { env: override.env } : {}),
+          ...(override?.files ? { files: override.files } : {}),
+        };
+      }),
       synthesize: spec.synthesize,
       synthesisEngine: spec.synthesisEngine,
       synthesisModel: spec.synthesisModel,

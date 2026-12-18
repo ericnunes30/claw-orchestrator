@@ -16,6 +16,7 @@
 import type { TestSnapshot } from '../verify/protected-tests.js';
 import type { AcceptanceContract } from '../verify/contract.js';
 import type { AgentBinding, EngineType } from '../types.js';
+import type { McpServers } from '../mcp-servers.js';
 import type { SwarmSpec } from '../swarm.js';
 
 // ─── Run + node state ───────────────────────────────────────────────────────
@@ -139,6 +140,8 @@ export interface AgentNode extends NodeBase, AgentBinding {
    * condition read. A reply that carries none fails the node.
    */
   jsonSchema?: NodeJsonSchema;
+  /** Declarative non-secret MCP servers for this node's session. */
+  mcpServers?: McpServers;
 }
 
 /** A JSON Schema as a node takes it: the object, its JSON text, or a file path. */
@@ -211,6 +214,8 @@ export interface FanoutAgentSpec extends AgentBinding {
    * (`VerifierNode.candidates`).
    */
   workspace?: 'worktree';
+  /** Declarative non-secret MCP servers for this agent's session. */
+  mcpServers?: McpServers;
 }
 
 export interface FanoutNode extends NodeBase {
@@ -597,6 +602,8 @@ export interface SwarmNode extends NodeBase {
     allowedTools?: string[];
     disallowedTools?: string[];
     appendSystemPrompt?: string;
+    /** Declarative non-secret MCP servers for the coordinator session. */
+    mcpServers?: McpServers;
   };
   swarm: SwarmSpec;
   cwd?: string;
@@ -738,6 +745,17 @@ export interface NodeRecord {
    * finished, because the only copy was in a `Map`.
    */
   data?: unknown;
+  /** Aggregated token and cost usage recorded for this node, when available. */
+  usage?: NodeUsage;
+}
+
+export interface NodeUsage {
+  costUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
 }
 
 /** Advisory only. A vote is recorded, never used as a termination condition. */
@@ -841,6 +859,8 @@ export interface RunRecord {
   /** Recorded for the record. Never consulted to decide completion. */
   consensusVotes?: ConsensusVote[];
   costUsd?: number;
+  /** Aggregated token and cost usage across nodes, when reported. */
+  usage?: NodeUsage;
   /**
    * Why the outcome is what it is, when that needs saying — chiefly when a
    * passing verdict was downgraded because the tree moved after the check.
@@ -911,9 +931,29 @@ export interface RunRecord {
 
 export type KernelEvent =
   | { ts: string; type: 'run_created'; runId: string; workflow: string }
-  | { ts: string; type: 'run_state'; state: RunState; outcome?: RunOutcome; error?: string }
-  | { ts: string; type: 'node_state'; node: string; state: NodeState; attempt?: number; error?: string }
+  | { ts: string; type: 'run_state'; state: RunState; outcome?: RunOutcome; error?: string; usage?: NodeUsage }
+  | {
+      ts: string;
+      type: 'node_state';
+      node: string;
+      state: NodeState;
+      attempt?: number;
+      error?: string;
+      usage?: NodeUsage;
+    }
   | { ts: string; type: 'node_output'; node: string; text: string }
+  | {
+      ts: string;
+      type: 'node_turn';
+      node: string;
+      agent?: string;
+      engine?: string;
+      model?: string;
+      cliVersion?: string;
+      usage: NodeUsage;
+      text?: string;
+      errors?: string[];
+    }
   /** `postId`: the forum post the steer was also written as, when there is one. */
   | { ts: string; type: 'steer'; node: string; text: string; postId?: string }
   /** A node finished holding `count` steers, taken in the order they were logged. */

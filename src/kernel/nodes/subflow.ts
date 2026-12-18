@@ -52,6 +52,7 @@ export function makeSubflowExecutor(kernel: RunKernel, resolve?: WorkflowResolve
     const record = await kernel.start(authored, {
       cwd: ctx.cwd,
       secrets: ctx.secrets,
+      ...(ctx.nodeOverrides ? { nodeOverrides: ctx.nodeOverrides } : {}),
       // The child works in the parent's tree; the tests as the parent found them are the reference.
       baseTests: ctx.record.baseTests,
       // On a parent whose agents share a forum, the child's agents are on it too.

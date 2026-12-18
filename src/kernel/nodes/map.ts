@@ -17,7 +17,13 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { mapItemTimeoutMs, OUTPUT_PREVIEW_CHARS, type NodeContext, type NodeResult } from '../engine.js';
+import {
+  mapItemTimeoutMs,
+  OUTPUT_PREVIEW_CHARS,
+  resolveNodeRuntimeOverride,
+  type NodeContext,
+  type NodeResult,
+} from '../engine.js';
 import { runAgentStep } from '../agent-step.js';
 import { hasBudgetCap } from '../../budget.js';
 import { mapBounded } from '../../concurrency.js';
@@ -324,6 +330,11 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
     const a2aAgent = target?.a2aAgent ?? (same ? spec.agent.a2aAgent : undefined);
     // The item's permissions, on its own engine, no further than the session the run is for may go.
     const held = heldPermissions(spec.agent, engine, ctx.record.permissionLimits);
+    const override = resolveNodeRuntimeOverride(
+      ctx,
+      [spec.id, `${spec.id}.agent`, `${spec.id}:agent`, `${spec.id}.${index}`, `${spec.id}:${index}`],
+      spec.agent.mcpServers,
+    );
     const r = await runAgentStep({
       manager,
       sessionName,
@@ -352,6 +363,9 @@ export async function executeMapNode(node: NodeSpec, ctx: NodeContext): Promise<
         // Tool lists only reach an engine that takes them: denied ones elsewhere were refused above.
         ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
         ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
+        ...(override?.mcpServers ? { mcpServers: override.mcpServers } : {}),
+        ...(override?.env ? { env: override.env } : {}),
+        ...(override?.files ? { files: override.files } : {}),
         ...(schema ? { jsonSchema: schema.text } : {}),
         // Writing items share a directory and take turns in it; each waits for as long as the node may run.
         ...(ctx.timeoutMs ? { workspaceLockTimeoutMs: ctx.timeoutMs } : {}),

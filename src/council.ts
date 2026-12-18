@@ -828,6 +828,9 @@ export class Council extends EventEmitter {
           ...(agent.a2aAgent === undefined ? {} : { a2aAgent: agent.a2aAgent }),
           effort: agent.effort,
           ultracode: agent.ultracode,
+          ...(agent.mcpServers ? { mcpServers: agent.mcpServers } : {}),
+          ...(agent.env ? { env: agent.env } : {}),
+          ...(agent.files ? { files: agent.files } : {}),
           // The seat's reply is what background work it launched reports (an ultracode workflow, a
           // background sub-agent, a grok run): each send returns with that, not the launch reply, so the
           // reply is judged whole and the seat is not stopped with its work still running.

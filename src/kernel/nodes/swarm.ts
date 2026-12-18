@@ -20,7 +20,15 @@
  * stops the coordinator, which ends the swarm `stopped` and its workers with it.
  */
 
-import type { NodeContext, NodeResult } from '../engine.js';
+import {
+  mergeNodeRuntimeOverrides,
+  resolveNodeRuntimeOverride,
+  type NodeContext,
+  type NodeResult,
+  type NodeRuntimeOverride,
+} from '../engine.js';
+import { knownVersionOfEngine } from '../../provenance.js';
+import type { NodeUsage } from '../types.js';
 import {
   DEFAULT_SWARM_TURN_TIMEOUT_MS,
   loadSwarm,
@@ -51,6 +59,30 @@ export interface SwarmNodeData {
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function workerOverridesFor(
+  nodeId: string,
+  all: Record<string, NodeRuntimeOverride> | undefined,
+  profileNames: ReadonlySet<string>,
+): Record<string, NodeRuntimeOverride> | undefined {
+  if (!all) return undefined;
+  const out: Record<string, NodeRuntimeOverride> = {};
+  const dot = `${nodeId}.`;
+  const colon = `${nodeId}:`;
+  for (const [k, v] of Object.entries(all)) {
+    if (k === nodeId || k === 'coordinator' || k === `${dot}coordinator` || k === `${colon}coordinator`) continue;
+    if (k.startsWith(dot)) {
+      const sub = k.slice(dot.length);
+      if (sub) out[sub] = mergeNodeRuntimeOverrides(out[sub], v) ?? v;
+    } else if (k.startsWith(colon)) {
+      const sub = k.slice(colon.length);
+      if (sub) out[sub] = mergeNodeRuntimeOverrides(out[sub], v) ?? v;
+    } else if (profileNames.has(k)) {
+      out[k] = mergeNodeRuntimeOverrides(v, out[k]) ?? v;
+    }
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 
 export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promise<NodeResult> {
   const spec = node as SwarmNode;
@@ -90,6 +122,17 @@ export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promis
   };
   ctx.setHandle({ abort: () => void stop() });
 
+  const coordOverride = resolveNodeRuntimeOverride(
+    ctx,
+    [spec.id, `${spec.id}.coordinator`, `${spec.id}:coordinator`],
+    c.mcpServers,
+  );
+  const swarmOverrides = workerOverridesFor(
+    spec.id,
+    ctx.nodeOverrides,
+    new Set(Object.keys(swarm.profiles ?? {})),
+  );
+
   try {
     await manager.startSession({
       name,
@@ -104,6 +147,10 @@ export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promis
       ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
       ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
       ...(c.appendSystemPrompt ? { appendSystemPrompt: c.appendSystemPrompt } : {}),
+      ...(coordOverride?.mcpServers ? { mcpServers: coordOverride.mcpServers } : {}),
+      ...(coordOverride?.env ? { env: coordOverride.env } : {}),
+      ...(coordOverride?.files ? { files: coordOverride.files } : {}),
+      ...(swarmOverrides ? { swarmOverrides } : {}),
       permissionMode: held.permissionMode as PermissionMode,
       swarm,
       ownerRunId: ctx.runId,
@@ -135,12 +182,13 @@ export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promis
         (r) => ({ error: r.error }),
         (err: Error) => ({ error: err.message }),
       );
-    // Each worker's spend as last seen, for a worker the swarm's own record has not counted yet.
+    // Each worker's spend and token usage as last seen, for workers that stop before the end.
     const seen = new Map<string, number>();
+    const seenTokens = new Map<string, TokenCounts>();
     for (;;) {
       const status = manager.swarmStatus(name);
       readStatus(data, status);
-      noteWorkerSpend(manager, data, seen);
+      noteWorkerSpend(manager, data, seen, seenTokens);
       const state = status?.state as SwarmRunState | undefined;
       if (state && SWARM_ENDED.has(state)) {
         // A coordinator that ended the swarm in its first turn is still finishing that turn.
@@ -153,27 +201,48 @@ export async function executeSwarmNode(node: NodeSpec, ctx: NodeContext): Promis
     }
     const firstError = (await first).error;
     const own = coordinatorSpend(manager, name);
+    const ownTokens = tokensOf(manager, name);
     if (ctx.signal.aborted) {
       await stop();
-      data.costUsd = await swarmSpend(manager, data, own, seen);
-      return { ok: false, error: 'cancelled', data, costUsd: data.costUsd };
+      data.costUsd = await swarmSpend(manager, data, own, seen, seenTokens);
+      return {
+        ok: false,
+        error: 'cancelled',
+        data,
+        costUsd: data.costUsd,
+        usage: sumSwarmUsage(data.costUsd, ownTokens, seenTokens),
+      };
     }
-    data.costUsd = await swarmSpend(manager, data, own, seen);
+    data.costUsd = await swarmSpend(manager, data, own, seen, seenTokens);
     const state = data.state;
     const ok = state === 'done';
+    const output = ok
+      ? (data.summary ?? 'done')
+      : `swarm ${data.swarmId ?? ''} ended ${state}${data.reason ? `: ${data.reason}` : ''}`.trim();
+    const error = ok
+      ? undefined
+      : `the swarm ended ${state}${data.reason ? `: ${data.reason}` : ''}${
+          firstError ? ` (the coordinator's first turn: ${firstError})` : ''
+        }`;
+    const usage = sumSwarmUsage(data.costUsd, ownTokens, seenTokens);
+    const cliVersion = c.engine ? knownVersionOfEngine(c.engine) : undefined;
+    ctx.emit({
+      ts: new Date().toISOString(),
+      type: 'node_turn',
+      node: spec.id,
+      ...(c.engine ? { engine: c.engine } : {}),
+      ...(c.model ? { model: c.model } : {}),
+      ...(cliVersion ? { cliVersion } : {}),
+      usage,
+      text: output,
+      errors: error ? [error] : [],
+    });
     return {
       ok,
-      output: ok
-        ? (data.summary ?? 'done')
-        : `swarm ${data.swarmId ?? ''} ended ${state}${data.reason ? `: ${data.reason}` : ''}`.trim(),
-      ...(ok
-        ? {}
-        : {
-            error: `the swarm ended ${state}${data.reason ? `: ${data.reason}` : ''}${
-              firstError ? ` (the coordinator's first turn: ${firstError})` : ''
-            }`,
-          }),
+      output,
+      ...(error ? { error } : {}),
       costUsd: data.costUsd,
+      usage,
       data,
     };
   } finally {
@@ -196,6 +265,49 @@ function readStatus(data: SwarmNodeData, status: Record<string, unknown> | undef
 
 type Manager = NonNullable<NodeContext['manager']>;
 
+interface TokenCounts {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+}
+
+function tokensOf(manager: Manager, session: string): TokenCounts | undefined {
+  try {
+    const status = manager.getStatus?.(session);
+    if (!status) return undefined;
+    return {
+      inputTokens: status.stats.tokensIn ?? 0,
+      outputTokens: status.stats.tokensOut ?? 0,
+      cacheReadTokens: status.stats.cachedTokens ?? 0,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function sumSwarmUsage(
+  costUsd: number | undefined,
+  own: TokenCounts | undefined,
+  seenTokens: Map<string, TokenCounts>,
+): NodeUsage {
+  let inputTokens = own?.inputTokens ?? 0;
+  let outputTokens = own?.outputTokens ?? 0;
+  let cacheReadTokens = own?.cacheReadTokens ?? 0;
+  for (const t of seenTokens.values()) {
+    inputTokens += t.inputTokens;
+    outputTokens += t.outputTokens;
+    cacheReadTokens += t.cacheReadTokens;
+  }
+  return {
+    costUsd: costUsd ?? 0,
+    inputTokens,
+    outputTokens,
+    reasoningTokens: 0,
+    cacheReadTokens,
+    cacheWriteTokens: 0,
+  };
+}
+
 /** A session's spend so far; undefined once it is gone. */
 function spendOf(manager: Manager, session: string): number | undefined {
   try {
@@ -211,12 +323,26 @@ function coordinatorSpend(manager: Manager, name: string): number {
   return spendOf(manager, name) ?? 0;
 }
 
-/** Each worker's session spend as it is now, kept at the highest seen. */
-function noteWorkerSpend(manager: Manager, data: SwarmNodeData, seen: Map<string, number>): void {
+/** Each worker's session spend and tokens as they are now, kept at the highest seen. */
+function noteWorkerSpend(
+  manager: Manager,
+  data: SwarmNodeData,
+  seen: Map<string, number>,
+  seenTokens: Map<string, TokenCounts>,
+): void {
   for (const m of (data.members ?? []) as Array<{ name?: string; session?: string }>) {
     if (!m.session || m.name === 'coordinator') continue;
     const usd = spendOf(manager, m.session);
     if (usd !== undefined && usd > (seen.get(m.session) ?? 0)) seen.set(m.session, usd);
+    const t = tokensOf(manager, m.session);
+    if (t) {
+      const prev = seenTokens.get(m.session);
+      seenTokens.set(m.session, {
+        inputTokens: Math.max(prev?.inputTokens ?? 0, t.inputTokens),
+        outputTokens: Math.max(prev?.outputTokens ?? 0, t.outputTokens),
+        cacheReadTokens: Math.max(prev?.cacheReadTokens ?? 0, t.cacheReadTokens),
+      });
+    }
   }
 }
 
@@ -236,13 +362,14 @@ async function swarmSpend(
   data: SwarmNodeData,
   own: number,
   seen: Map<string, number>,
+  seenTokens: Map<string, TokenCounts>,
 ): Promise<number> {
   const deadline = Date.now() + WORKERS_STOP_WAIT_MS;
   const workers = ((data.members ?? []) as Array<{ name?: string; session?: string }>).filter(
     (m) => m.session && m.name !== 'coordinator',
   );
   while (Date.now() < deadline && workers.some((m) => spendOf(manager, m.session!) !== undefined)) {
-    noteWorkerSpend(manager, data, seen);
+    noteWorkerSpend(manager, data, seen, seenTokens);
     await sleep(SWARM_POLL_MS / 4);
   }
   await sleep(STATE_SETTLE_MS);

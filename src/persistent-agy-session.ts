@@ -664,6 +664,7 @@ export class PersistentAgySession extends BaseOneShotSession {
       const proc = spawnEngine(this.engineBin, ['models'], {
         launcher: this.options.launcher,
         cwd: this.options.cwd || process.cwd(),
+        env: this._buildSpawnEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       let out = '';
@@ -1149,7 +1150,7 @@ export class PersistentAgySession extends BaseOneShotSession {
       const proc = spawnEngine(this.engineBin, args, {
         launcher: this.options.launcher,
         cwd: this.options.cwd,
-        env: { ...process.env, ...agyAutoCompactEnv(this.options.autoCompactWindow) },
+        env: this._buildSpawnEnv(agyAutoCompactEnv(this.options.autoCompactWindow)),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.currentProc = proc;

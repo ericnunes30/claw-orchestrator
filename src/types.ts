@@ -114,6 +114,8 @@ export interface AgentBinding {
    * `command` runs a send: checked against the engine's command list first. Not with `mode`.
    */
   command?: string;
+  /** Declarative MCP servers bound to this agent. */
+  mcpServers?: Record<string, McpServerSpec>;
 }
 
 /**
@@ -804,6 +806,29 @@ export interface SessionConfig {
    * agent's URL, or, from a local caller only, an inline config.
    */
   a2aAgent?: A2aAgentConfig | string;
+  /**
+   * Ephemeral environment variables passed to this session's engine subprocesses,
+   * filtered by `withoutServerCredential`. Never persisted to disk or logged.
+   */
+  env?: Record<string, string>;
+  /**
+   * Ephemeral virtual config files for this session (e.g. `'opencode.json'`,
+   * `'.codex/config.toml'`), projected per session in isolation without touching
+   * the shared workspace. Never persisted to disk.
+   */
+  files?: Record<string, string>;
+  /**
+   * Internal, set by `swarm` workflow nodes: in-memory per-profile / per-worker
+   * overrides (`env`, `files`, `mcpServers`) forwarded to workers. Never persisted.
+   */
+  swarmOverrides?: Record<
+    string,
+    {
+      env?: Record<string, string>;
+      files?: Record<string, string>;
+      mcpServers?: Record<string, McpServerSpec>;
+    }
+  >;
 }
 
 // ─── Session Stats ───────────────────────────────────────────────────────────
@@ -1577,6 +1602,8 @@ export interface PluginConfig {
   proxy?: ProxyConfig;
   /** Override or extend model pricing at runtime without a new release. */
   pricingOverrides?: Record<string, Partial<ModelPricing>>;
+  /** Disable terminal TTY delivery polling for headless workflow runs (or set CLAWO_HEADLESS=1). */
+  disableTtyDelivery?: boolean;
 }
 
 export interface ProxyConfig {
@@ -1685,6 +1712,9 @@ export interface AgentPersona extends AgentBinding {
   /** Per-agent reasoning effort passed to the agent's session. */
   /** Per-agent ultracode / dynamic workflows (council, claude engine only). */
   ultracode?: boolean;
+  /** Runtime-only env/files forwarded in memory (never persisted). */
+  env?: Record<string, string>;
+  files?: Record<string, string>;
 }
 
 export interface CouncilConfig {

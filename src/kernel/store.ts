@@ -143,15 +143,31 @@ export function runExists(runId: string): boolean {
  * memory. This is the second line: even a spec that should not contain one is
  * scrubbed on the way out, so a future field cannot leak by omission.
  */
-const NEVER_PERSIST = new Set(['customengine', 'plannercustomengine', 'codercustomengine', 'reviewercustomengine']);
+const NEVER_PERSIST = new Set([
+  'customengine',
+  'plannercustomengine',
+  'codercustomengine',
+  'reviewercustomengine',
+  'nodeoverrides',
+  'swarmoverrides',
+  'secrets',
+  'env',
+  'files',
+]);
 
-export function sanitizeForDisk<T>(value: T): T {
-  if (Array.isArray(value)) return value.map((v) => sanitizeForDisk(v)) as unknown as T;
+/** Keys whose legitimate child `files` map is a git/test digest rather than session file overrides. */
+const KEEP_FILES_PARENTS = new Set(['basetests', 'landed']);
+
+export function sanitizeForDisk<T>(value: T, parentKey?: string): T {
+  if (Array.isArray(value)) return value.map((v) => sanitizeForDisk(v, parentKey)) as unknown as T;
   if (!value || typeof value !== 'object') return value;
   const out: Record<string, unknown> = {};
   for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-    if (NEVER_PERSIST.has(key.toLowerCase())) continue;
-    out[key] = sanitizeForDisk(v);
+    const lower = key.toLowerCase();
+    if (NEVER_PERSIST.has(lower) && !(lower === 'files' && parentKey && KEEP_FILES_PARENTS.has(parentKey))) {
+      continue;
+    }
+    out[key] = sanitizeForDisk(v, lower);
   }
   return out as unknown as T;
 }
@@ -681,7 +697,10 @@ function stageLocked(runId: string, batch: CommitBatch): void {
     fs.writeFileSync(path.join(staging, 'run.json'), JSON.stringify(sanitizeForDisk(batch.record), null, 2));
   }
   if (batch.events?.length) {
-    fs.writeFileSync(path.join(staging, 'events.jsonl'), batch.events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    fs.writeFileSync(
+      path.join(staging, 'events.jsonl'),
+      batch.events.map((e) => JSON.stringify(sanitizeForDisk(e))).join('\n') + '\n',
+    );
   }
   fs.writeFileSync(path.join(staging, 'manifest.json'), JSON.stringify(manifest));
 

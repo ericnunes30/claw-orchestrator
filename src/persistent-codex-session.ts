@@ -26,15 +26,20 @@
 
 import { killEngineTree, spawnEngine } from './engine-spawn.js';
 import {
-  writeFileSync,
-  unlinkSync,
-  readFileSync,
-  readdirSync,
-  openSync,
-  fstatSync,
-  readSync,
+  chmodSync,
   closeSync,
+  copyFileSync,
+  existsSync,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
   statSync,
+  unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
@@ -58,6 +63,7 @@ import type {
 } from './types.js';
 import { AUX_TIMEOUT_MS, SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
+import { filterSessionEnv } from './kernel/secrets.js';
 import type { NativeModes } from './modes.js';
 import { sanitizeSecrets } from './sanitize.js';
 import { withPlanInstruction } from './capability-fallbacks.js';
@@ -83,7 +89,6 @@ import {
 import {
   CodexRolloutTail,
   codexCostParts,
-  codexSessionsRoot,
   codexTotalsSince,
   findCodexRollout,
   lastTotals,
@@ -250,6 +255,53 @@ export const CODEX_NATIVE_MODES: NativeModes = {
   },
 };
 
+export interface IsolatedCodexHome {
+  readonly dir: string;
+  dispose(): void;
+}
+
+/**
+ * Materialize an ephemeral `CODEX_HOME` (mode 0700) carrying `config.toml`
+ * (mode 0600) and a copy of the active `auth.json` if one exists so parallel
+ * Codex turns never collide on `~/.codex/config.toml`.
+ */
+export function prepareIsolatedCodexHome(
+  configToml: string | undefined,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): IsolatedCodexHome | undefined {
+  if (configToml === undefined) return undefined;
+  const dir = mkdtempSync(join(tmpdir(), 'clawo-codex-home-'));
+  try {
+    chmodSync(dir, 0o700);
+    const sourceHome = baseEnv.CODEX_HOME || join(homedir(), '.codex');
+    const sourceAuth = join(sourceHome, 'auth.json');
+    if (existsSync(sourceAuth)) {
+      const targetAuth = join(dir, 'auth.json');
+      copyFileSync(sourceAuth, targetAuth);
+      chmodSync(targetAuth, 0o600);
+    }
+    const targetConfig = join(dir, 'config.toml');
+    writeFileSync(targetConfig, configToml, { mode: 0o600 });
+    chmodSync(targetConfig, 0o600);
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
+  let disposed = false;
+  return {
+    dir,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of temp CODEX_HOME directory.
+      }
+    },
+  };
+}
+
 export class PersistentCodexSession extends BaseOneShotSession {
   /** Commands are app-server RPCs, run on a short-lived app-server: slash text reaches the model as text. */
   readonly commandStyle = 'rpc' as const;
@@ -259,6 +311,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
   private readonly _mcpSecrets = new McpSecretFiles();
   /** The variables a turn's process needs for the session's MCP servers. */
   private _mcpEnv: Record<string, string> = {};
+  /** Ephemeral CODEX_HOME created when files['.codex/config.toml'] is supplied; removed at stop. */
+  private _codexHome?: IsolatedCodexHome;
   /** `--output-schema`: the last message is the schema-shaped JSON. */
   readonly nativeJsonSchema = true;
   /** `codex exec fork <thread>` on the first send. */
@@ -402,18 +456,46 @@ export class PersistentCodexSession extends BaseOneShotSession {
    * take, and an MCP server named like one of Codex's own configuration, before
    * any turn runs.
    */
+  private _codexHomeDir(): string {
+    return this._codexHome?.dir || this.options.env?.CODEX_HOME || process.env.CODEX_HOME || join(homedir(), '.codex');
+  }
+
+  private _codexSessionsRoot(): string {
+    return join(this._codexHomeDir(), 'sessions');
+  }
+
+  private _codexSpawnEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    return this._buildSpawnEnv({
+      ...this._mcpEnv,
+      ...(this._codexHome ? { CODEX_HOME: this._codexHome.dir } : {}),
+      ...extra,
+    });
+  }
+
   override async start(): Promise<this> {
     codexConfigArgs(this.options.codexConfig);
     codexFeatureArgs(this.options.codexFeatures);
     codexTurnCommand(this.options.turnCommand);
-    await refuseConfiguredMcpNames('codex', this.options.mcpServers, {
-      bin: this.engineBin,
-      cwd: this.options.cwd,
-      launcher: this.options.launcher,
-      codexProfile: this.options.codexProfile,
-    });
-    this._seedPriorUsage();
-    return super.start();
+    this._codexHome?.dispose();
+    this._codexHome = prepareIsolatedCodexHome(
+      this.options.files?.['.codex/config.toml'],
+      this._buildSpawnEnv(),
+    );
+    try {
+      await refuseConfiguredMcpNames('codex', this.options.mcpServers, {
+        bin: this.engineBin,
+        cwd: this.options.cwd,
+        launcher: this.options.launcher,
+        env: this._codexSpawnEnv(),
+        codexProfile: this.options.codexProfile,
+      });
+      this._seedPriorUsage();
+      return await super.start();
+    } catch (err) {
+      this._codexHome?.dispose();
+      this._codexHome = undefined;
+      throw err;
+    }
   }
 
   /**
@@ -431,7 +513,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
     const threadId = this.codexThreadId ?? this._forkSourceId;
     if (!threadId) return;
     try {
-      const file = findCodexRollout(threadId);
+      const file = findCodexRollout(threadId, this._codexSessionsRoot());
       if (!file) return;
       const { text } = readFileSlice(file, {});
       const main = lastTotals(text);
@@ -440,7 +522,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
         this._priced.set('main', { ...main });
         this._mainTotals = { ...main };
       }
-      for (const u of this._rolloutTail.subAgentUsage(subAgentThreadIds(text), codexSessionsRoot())) {
+      for (const u of this._rolloutTail.subAgentUsage(subAgentThreadIds(text), this._codexSessionsRoot())) {
         this._priorTotals.set(u.threadId, u.totals);
         this._priced.set(u.threadId, { ...u.totals });
         // Kept, so a sub-agent this session's turns take up again bills what it adds.
@@ -502,7 +584,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
     if (this._rolloutRead || !threadId) return;
     this._rolloutRead = true;
     try {
-      const match = findCodexRollout(threadId);
+      const match = findCodexRollout(threadId, this._codexSessionsRoot());
       if (!match) return;
       this._rolloutPath = match;
 
@@ -587,7 +669,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
    */
   private _generatedImages(): Set<string> {
     if (!this.codexThreadId) return new Set();
-    const dir = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'generated_images', this.codexThreadId);
+    const dir = join(this._codexHomeDir(), 'generated_images', this.codexThreadId);
     try {
       return new Set(
         readdirSync(dir)
@@ -782,7 +864,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
       const proc = spawnEngine(this.engineBin, args, {
         launcher: this.options.launcher,
         cwd: this.options.cwd,
-        env: { ...process.env, ...this._mcpEnv },
+        env: this._codexSpawnEnv(),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       this.currentProc = proc;
@@ -1105,7 +1187,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
       sum.costUsd += cost.input + cost.cached + cost.output;
     }
     if (!ids.length) return undefined;
-    const stopped = subAgentTurnsStopped(ids, Date.now(), codexSessionsRoot());
+    const stopped = subAgentTurnsStopped(ids, Date.now(), this._codexSessionsRoot());
     return {
       conversations: ids.length,
       ...sum,
@@ -1189,7 +1271,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
         if (!this._subAgents.has(id)) this._subAgents.set(id, { totals: { ...ZERO } });
       }
       if (!this._subAgents.size) return;
-      for (const u of this._rolloutTail.subAgentUsage([...this._subAgents.keys()], codexSessionsRoot())) {
+      for (const u of this._rolloutTail.subAgentUsage([...this._subAgents.keys()], this._codexSessionsRoot())) {
         this._subAgents.set(u.threadId, { totals: u.totals, model: u.model });
       }
       this._updateCost();
@@ -1210,7 +1292,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
   liveSpend(): number | undefined {
     const review = this._job;
     if (!this.currentProc && review?.reviewSince !== undefined && review.threadId) {
-      const reviewer = reviewRolloutUsage(review.threadId, review.reviewSince);
+      const reviewer = reviewRolloutUsage(review.threadId, review.reviewSince, this._codexSessionsRoot());
       if (!reviewer.totals) return 0;
       const cost = codexCostParts(reviewer.model ?? this._billedModel(), reviewer.totals);
       return cost.input + cost.cached + cost.output;
@@ -1234,7 +1316,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
       let spent = turn.totals ? usd(model, codexTotalsSince(turn.totals, start?.main)) : 0;
       // A sub-agent is a thread of the codex process, so only those this turn named can be running.
       if (turn.subAgents.length) {
-        for (const u of this._rolloutTail.subAgentUsage(turn.subAgents, codexSessionsRoot())) {
+        for (const u of this._rolloutTail.subAgentUsage(turn.subAgents, this._codexSessionsRoot())) {
           spent += usd(u.model ?? model, codexTotalsSince(u.totals, this._priced.get(u.threadId)));
         }
       }
@@ -1262,7 +1344,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
   private _liveRollout(threadId: string): string | undefined {
     if (this._rolloutPath) return this._rolloutPath;
     if (this._liveRolloutPath?.threadId !== threadId) {
-      const found = findCodexRollout(threadId);
+      const found = findCodexRollout(threadId, this._codexSessionsRoot());
       if (!found) return undefined;
       this._liveRolloutPath = { threadId, path: found };
     }
@@ -1299,6 +1381,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
     if (this._job) this._job.stopped = true;
     for (const client of this._appClients) client.close();
     this._mcpSecrets.dispose();
+    this._codexHome?.dispose();
+    this._codexHome = undefined;
   }
 
   /**
@@ -1344,11 +1428,16 @@ export class PersistentCodexSession extends BaseOneShotSession {
       (this.options.sandboxMode || 'workspace-write') === 'read-only',
       this._mcpSecrets,
     );
+    const customEnv = filterSessionEnv(this.options.env);
     return {
       bin: this.engineBin,
       cwd: this.options.cwd,
       launcher: this.options.launcher,
-      env: mcp.env,
+      env: {
+        ...customEnv,
+        ...mcp.env,
+        ...(this._codexHome ? { CODEX_HOME: this._codexHome.dir } : {}),
+      },
       args: [
         ...mcp.args,
         ...codexConfigArgs(this.options.codexConfig),
@@ -1665,7 +1754,9 @@ export class PersistentCodexSession extends BaseOneShotSession {
     const auxTimeout = opts.timeout || AUX_TIMEOUT_MS;
     switch (name) {
       case 'rollout': {
-        const file = this.codexThreadId ? (this._rolloutPath ?? findCodexRollout(this.codexThreadId)) : undefined;
+        const file = this.codexThreadId
+          ? (this._rolloutPath ?? findCodexRollout(this.codexThreadId, this._codexSessionsRoot()))
+          : undefined;
         return {
           name,
           ok: !!file,
@@ -1813,7 +1904,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
 
   /** The spend of the reviewer a review of `threadId` that began at `since` ran, from its rollout. */
   private _addReviewerUsage(threadId: string, since: number): void {
-    const reviewer = reviewRolloutUsage(threadId, since);
+    const reviewer = reviewRolloutUsage(threadId, since, this._codexSessionsRoot());
     if (reviewer.totals) this._addExtraUsage(reviewer.totals, reviewer.model);
   }
 

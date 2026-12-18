@@ -842,6 +842,24 @@ program
   });
 
 program
+  .command('versions')
+  .description('Report clawo version and detected coding engine CLI versions')
+  .option('--json', 'Emit structured JSON output')
+  .action(async (opts) => {
+    const { probeEngineVersions } = await import('../src/workflow-exec.js');
+    const report = await probeEngineVersions();
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(`clawo ${report.clawoVersion}`);
+    for (const [name, info] of Object.entries(report.engines)) {
+      const ver = info.version ?? '-';
+      console.log(`  ${name.padEnd(10)} ${info.binary.padEnd(18)} ${ver.padEnd(16)} ${info.status}`);
+    }
+  });
+
+program
   .command('config')
   .description(
     'Show or change the defaults every session takes when its caller leaves a field out: the default engine, and any session field for every engine or for one (`defaults.engine`, `defaults.effort`, `engines.codex.model`, …)',
@@ -1336,8 +1354,44 @@ program
 
 // ─── workflow / verify ──────────────────────────────────────────────────────
 
-program
+const workflowCmd = program
   .command('workflow')
+  .description('List, inspect, execute, and control durable workflow runs');
+
+workflowCmd
+  .command('exec')
+  .description('Execute a workflow spec headlessly in-process and stream NDJSON events to stdout')
+  .option('--cwd <dir>', 'Project working directory', process.cwd())
+  .option('--run-id <id>', 'Explicit workflow run id')
+  .option('--state-dir <dir>', 'Directory for workflow state (sets CLAWO_WF_DIR before initialization)')
+  .option('--timeout-ms <n>', 'Overall workflow timeout in milliseconds')
+  .option('--stdin', 'Read { spec, secrets?, nodeOverrides? } JSON from stdin')
+  .action(async (opts) => {
+    if (!opts.stdin) {
+      usage('--stdin is required for `clawo workflow exec`');
+      return;
+    }
+    const timeoutMs = opts.timeoutMs !== undefined ? Number(opts.timeoutMs) : undefined;
+    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+      usage('--timeout-ms must be a positive number');
+      return;
+    }
+    const { runWorkflowExecCommand } = await import('../src/workflow-exec.js');
+    try {
+      process.exitCode = await runWorkflowExecCommand({
+        cwd: path.resolve(opts.cwd),
+        ...(opts.runId ? { runId: String(opts.runId) } : {}),
+        ...(opts.stateDir ? { stateDir: path.resolve(opts.stateDir) } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        stdin: true,
+      });
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
+workflowCmd
+  .command('control', { isDefault: true })
   .description('List, inspect, and control durable workflow runs')
   .argument('<action>', 'list | show | cancel | resume | steer | approve')
   .argument('[runId]', 'Run id (not needed for `list`)')

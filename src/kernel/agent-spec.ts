@@ -111,6 +111,10 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   'sessionname',
   'threadid',
   'claudeaccount',
+  'env',
+  'files',
+  'swarmoverrides',
+  'nodeoverrides',
 ]);
 
 /**
@@ -170,8 +174,16 @@ function engineLists(node: NodeSpec): Array<{ where: string; list: unknown }> {
   if (node.kind === 'goal' && node.judge !== undefined && typeof node.judge !== 'boolean') {
     out.push({ where: 'judge', list: Array.isArray(node.judge) ? node.judge : node.judge?.engines });
   }
-  if (node.kind === 'swarm' && Array.isArray(node.swarm?.engines)) {
-    out.push({ where: 'swarm.engines', list: node.swarm.engines });
+  if (node.kind === 'swarm') {
+    if (Array.isArray(node.swarm?.engines)) out.push({ where: 'swarm.engines', list: node.swarm.engines });
+    const profiles = isObj(node.swarm) && isObj(node.swarm.profiles) ? node.swarm.profiles : undefined;
+    if (profiles) {
+      for (const [id, prof] of Object.entries(profiles)) {
+        if (isObj(prof) && Array.isArray(prof.fallbackEngines)) {
+          out.push({ where: `swarm.profiles.${id}.fallbackEngines`, list: prof.fallbackEngines });
+        }
+      }
+    }
   }
   if (node.kind === 'fanout' || node.kind === 'council') {
     for (const a of node.agents ?? []) {
@@ -230,6 +242,11 @@ function agentSites(node: NodeSpec): AgentSite[] {
       break;
     case 'swarm':
       add('coordinator', node.coordinator, 'full');
+      if (isObj(node.swarm) && isObj(node.swarm.profiles)) {
+        for (const [id, prof] of Object.entries(node.swarm.profiles)) {
+          add(`profile '${id}'`, prof, 'sandbox');
+        }
+      }
       break;
   }
   return sites;

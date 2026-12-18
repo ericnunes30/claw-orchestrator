@@ -32,6 +32,7 @@ import { fenceForumText } from './kernel/forum/render.js';
 import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
 import { deniedToolsProblem, heldPermissions, type PermissionLimits } from './kernel/limits.js';
 import { fallbackEnginesToolsProblem } from './failover.js';
+import type { McpServers } from './mcp-servers.js';
 import * as path from 'node:path';
 
 /** Minimal SessionManager surface used by Fanout (avoids a circular import). */
@@ -79,6 +80,9 @@ export interface FanoutAgentSpec extends AgentBinding {
    * the agent's `structured` result.
    */
   jsonSchema?: string;
+  mcpServers?: McpServers;
+  env?: Record<string, string>;
+  files?: Record<string, string>;
 }
 
 export interface FanoutConfig {
@@ -182,6 +186,15 @@ export interface FanoutAgentResult {
   durationMs: number;
   /** What this agent's turn cost, as its send measured it. */
   costUsd?: number;
+  /** Structured token/cost usage for this agent's turn, when reported. */
+  usage?: {
+    costUsd: number;
+    inputTokens: number;
+    outputTokens: number;
+    reasoningTokens: number;
+    cacheReadTokens: number;
+    cacheWriteTokens: number;
+  };
   /** How long the agent's turn waited for its workspace, behind another writing agent's. */
   workspaceWaitMs?: number;
   /** A goal agent: the child run its goal ran in, and how the goal ended. */
@@ -362,6 +375,9 @@ export class Fanout {
           this.config.workspaceLockTimeoutMs ??
           Math.max(DEFAULT_WORKSPACE_WAIT_MS, this.config.agents.length * timeoutMs),
         ...(spec.a2aAgent === undefined ? {} : { a2aAgent: spec.a2aAgent }),
+        ...(spec.mcpServers ? { mcpServers: spec.mcpServers } : {}),
+        ...(spec.env ? { env: spec.env } : {}),
+        ...(spec.files ? { files: spec.files } : {}),
         ...this._owner(),
       });
       this._live.add(sessionName);
@@ -392,6 +408,20 @@ export class Fanout {
         !result.error &&
         (before && after ? (after.turns > before.turns ? after.turnsSucceeded > before.turnsSucceeded : true) : true);
       const error = ok ? undefined : result.error || 'engine did not report the turn as succeeded';
+      const cached =
+        before && after
+          ? Math.max(0, (after.cachedTokens ?? 0) - (before.cachedTokens ?? 0))
+          : (after?.cachedTokens ?? 0);
+      const usage = result.usage
+        ? {
+            costUsd: result.usage.costUsd,
+            inputTokens: result.usage.tokensIn,
+            outputTokens: result.usage.tokensOut,
+            reasoningTokens: 0,
+            cacheReadTokens: cached,
+            cacheWriteTokens: 0,
+          }
+        : undefined;
       return {
         agent: spec.name,
         engine,
@@ -404,6 +434,7 @@ export class Fanout {
         ...(result.structuredOutputError ? { structuredError: result.structuredOutputError } : {}),
         durationMs: Date.now() - start,
         ...(result.usage ? { costUsd: this._charge(result.usage.costUsd) } : {}),
+        ...(usage ? { usage } : {}),
         ...(result.workspaceWaitMs ? { workspaceWaitMs: result.workspaceWaitMs } : {}),
       };
     } catch (err) {
@@ -461,11 +492,11 @@ export class Fanout {
     return costUsd;
   }
 
-  private _stats(name: string): { turns: number; turnsSucceeded: number } | undefined {
+  private _stats(name: string): { turns: number; turnsSucceeded: number; cachedTokens?: number } | undefined {
     if (!this.manager.getStatus) return undefined;
     try {
       const s = this.manager.getStatus(name).stats;
-      return { turns: s.turns, turnsSucceeded: s.turnsSucceeded };
+      return { turns: s.turns, turnsSucceeded: s.turnsSucceeded, cachedTokens: s.cachedTokens };
     } catch {
       return undefined;
     }

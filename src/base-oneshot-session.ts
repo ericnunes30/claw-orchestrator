@@ -25,6 +25,7 @@ import {
 import { resolveAlias, getContextWindow } from './models.js';
 import { EngineProcessSet, killEngineTree } from './engine-spawn.js';
 import { MAX_HISTORY_ITEMS, DEFAULT_HISTORY_LIMIT, SESSION_EVENT } from './constants.js';
+import { withoutServerCredential } from './kernel/secrets.js';
 
 // ─── Engine Configuration ──────────────────────────────────────────────────
 
@@ -542,5 +543,14 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
         ((this._stats.tokensIn + this._stats.cacheCreationTokens) / 1_000_000) * pricing.input +
         (this._stats.tokensOut / 1_000_000) * pricing.output;
     }
+  }
+
+  protected _buildSpawnEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    const customEnv = this.options.env ? withoutServerCredential(this.options.env) : undefined;
+    return {
+      ...process.env,
+      ...customEnv,
+      ...extra,
+    };
   }
 }

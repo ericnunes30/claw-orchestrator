@@ -67,6 +67,7 @@ import type {
   TurnResult,
 } from './types.js';
 import { sanitizeSecrets } from './sanitize.js';
+import { withoutServerCredential } from './kernel/secrets.js';
 import { acpMcpServers, type AcpMcpCapabilities } from './mcp-servers.js';
 import { generatedMediaFields, type GrokMedia } from './grok-cli.js';
 import { readImageFile } from './validation.js';
@@ -575,10 +576,11 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     this.disposeEnvironment = own?.dispose;
     let proc: ChildProcess;
     try {
+      const sessionEnv = this.options.env ? withoutServerCredential(this.options.env) : undefined;
       proc = spawnEngine(command, this.agent.args ?? [], {
         launcher: this.options.launcher,
         cwd,
-        env: { ...process.env, ...this.agent.env, ...own?.env },
+        env: { ...process.env, ...this.agent.env, ...own?.env, ...sessionEnv },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (err) {
